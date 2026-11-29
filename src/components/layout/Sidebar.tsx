@@ -5,6 +5,8 @@ import { formatSpeed } from '../../lib/format'
 import { isRunningStatus } from '../../lib/labels'
 import { updateProgressPercent } from '../../lib/updateFlow'
 import { cx } from '../../lib/cx'
+import { useModelUpdateStore } from '../../store/modelUpdateStore'
+import { downloadQueue } from '../../lib/downloadQueue'
 
 const NAV: Array<{ page: PageKey; label: string; icon: LucideIcon }> = [
   { page: 'browse', label: '浏览仓库', icon: Compass },
@@ -16,7 +18,9 @@ const NAV: Array<{ page: PageKey; label: string; icon: LucideIcon }> = [
 export function Sidebar() {
   const page = useAppStore((state) => state.page)
   const setPage = useAppStore((state) => state.setPage)
-  const tasks = useAppStore((state) => state.tasks)
+  const ordinaryTasks = useAppStore((state) => state.tasks)
+  const updates = useModelUpdateStore(state => state.jobs)
+  const tasks = downloadQueue(ordinaryTasks, updates)
   const appVersion = useAppStore((state) => state.appVersion)
   const update = useAppStore((state) => state.update)
   const installUpdate = useAppStore((state) => state.installUpdate)
@@ -60,7 +64,7 @@ export function Sidebar() {
         {running.length > 0 ? (
           <button type="button" onClick={() => setPage('downloads')} className="mb-5 w-full rounded-control py-2 text-left hover:text-primary">
             <span className="flex items-center gap-2 text-meta text-fg-secondary"><Download className="h-3.5 w-3.5" aria-hidden="true" />下载中</span>
-            <span className="mt-1 block text-body font-medium tabular-nums">{totalSpeed > 0 ? formatSpeed(totalSpeed) : '正在连接…'}</span>
+            <span className="mt-1 block text-body font-medium tabular-nums">{totalSpeed > 0 ? formatSpeed(totalSpeed) : running.some(task => task.modelUpdate) ? '正在处理更新…' : '正在连接…'}</span>
           </button>
         ) : null}
         <p className="text-meta text-fg-muted">

@@ -10,10 +10,11 @@ import {
   SearchX,
   Trash2,
 } from '../components/icons'
-import type { DownloadTask, TaskStatus } from '../types'
+import type { TaskStatus } from '../types'
+import { downloadQueue, type QueueTask as DownloadTask } from '../lib/downloadQueue'
+import { useModelUpdateStore, runModelUpdateAction, refreshModelUpdates } from '../store/modelUpdateStore'
 import {
   cancelDownload,
-  clearFinished,
   revealDownload,
   pauseAll,
   pauseDownload,
@@ -35,7 +36,6 @@ import {
 import { useAppStore } from '../store/appStore'
 import { APP_REFRESH_PAGE_EVENT } from '../components/layout/useGlobalShortcuts'
 import { TaskRow } from '../components/downloads/TaskRow'
-import { ModelUpdatePanel } from '../components/downloads/ModelUpdatePanel'
 import { Button } from '../components/ui/Button'
 import { Checkbox } from '../components/ui/Checkbox'
 import { ConfirmDialog } from '../components/ui/ConfirmDialog'
@@ -100,7 +100,9 @@ function matchesFilter(task: DownloadTask, filter: FilterKey): boolean {
 }
 
 export default function DownloadsPage() {
-  const tasks = useAppStore((state) => state.tasks)
+  const ordinaryTasks = useAppStore((state) => state.tasks)
+  const updates = useModelUpdateStore(state => state.jobs)
+  const tasks = useMemo(() => downloadQueue(ordinaryTasks, updates), [ordinaryTasks, updates])
   const snapshotStatus = useAppStore((state) => state.snapshotStatus)
   const snapshotError = useAppStore((state) => state.snapshotError)
   const loadSnapshot = useAppStore((state) => state.loadSnapshot)
@@ -124,6 +126,7 @@ export default function DownloadsPage() {
       const detail = (event as CustomEvent<{ page?: string }>).detail
       if (detail?.page && detail.page !== 'downloads') return
       void loadSnapshot(true)
+      void refreshModelUpdates()
     }
     window.addEventListener(APP_REFRESH_PAGE_EVENT, handler)
     return () => window.removeEventListener(APP_REFRESH_PAGE_EVENT, handler)
@@ -155,8 +158,14 @@ export default function DownloadsPage() {
     [tasks],
   )
   const totalSpeed = runningTasks.reduce((sum, task) => sum + task.speed, 0)
-  const terminalCount = counts.completed + counts.error + counts.cancelled
-  const resumableCount = counts.paused + counts.error + counts.cancelled
+  const pausableCount = tasks.filter(task => task.modelUpdate
+    ? ['queued', 'downloading', 'verifying'].includes(task.modelUpdate.phase)
+    : isRunningStatus(task.status) || task.status === 'queued').length
+  const terminalCount = tasks.filter(task => !task.modelUpdate && isTerminalStatus(task.status)).length
+    + updates.filter(job => job.phase === 'cancelled').length
+  const resumableCount = tasks.filter(task => task.modelUpdate
+    ? ['paused', 'blocked', 'failed'].includes(task.modelUpdate.phase)
+    : ['paused', 'error', 'cancelled'].includes(task.status)).length
 
   const visibleTasks = useMemo(() => {
     return tasks
@@ -219,16 +228,17 @@ export default function DownloadsPage() {
   }
 
   const handlePause = (task: DownloadTask) => {
-    void runTaskAction(task, () => pauseDownload(task.taskId), '已请求暂停')
+    void runTaskAction(task, () => task.modelUpdate ? runModelUpdateAction(task.modelUpdate.id, 'pause') : pauseDownload(task.taskId), '已请求暂停')
   }
   const handleResume = (task: DownloadTask) => {
-    void runTaskAction(task, () => resumeDownload(task.taskId), '已加入继续队列')
+    void runTaskAction(task, () => task.modelUpdate ? runModelUpdateAction(task.modelUpdate.id, 'resume') : resumeDownload(task.taskId), '已加入继续队列')
   }
   const handleRetry = (task: DownloadTask) => {
-    void runTaskAction(task, () => retryDownload(task.taskId), '已重新加入下载队列')
+    void runTaskAction(task, () => task.modelUpdate ? runModelUpdateAction(task.modelUpdate.id, 'resume') : retryDownload(task.taskId), '已重新加入下载队列')
   }
   const handleRemove = (task: DownloadTask) => {
     void runTaskAction(task, async () => {
+      if (task.modelUpdate) { await runModelUpdateAction(task.modelUpdate.id, 'dismiss'); return }
       await removeTasks([task.taskId])
       useAppStore.getState().removeTasks([task.taskId])
     }, '已删除任务记录')
@@ -248,7 +258,8 @@ export default function DownloadsPage() {
     if (!cancelTarget) return
     setCancelBusy(true)
     try {
-      await cancelDownload(cancelTarget.taskId, cancelDeletePartial)
+      if (cancelTarget.modelUpdate) await runModelUpdateAction(cancelTarget.modelUpdate.id, 'cancel')
+      else await cancelDownload(cancelTarget.taskId, cancelDeletePartial)
       pushToast(
         'success',
         '已取消下载',
@@ -266,6 +277,8 @@ export default function DownloadsPage() {
 
   const handleBatch = async (batch: TaskBatch, action: 'pause' | 'resume' | 'retry') => {
     const targets = batch.tasks.filter((task) => {
+      const update = (task as DownloadTask).modelUpdate
+      if (update && action === 'pause') return ['queued', 'downloading', 'verifying'].includes(update.phase)
       if (action === 'pause') return isRunningStatus(task.status) || task.status === 'queued'
       if (action === 'resume') return task.status === 'paused'
       return task.status === 'error'
@@ -273,7 +286,16 @@ export default function DownloadsPage() {
     if (targets.length === 0) return
     setBatchBusy(batch.key)
     try {
+      const handledUpdates = new Set<string>()
       for (const task of targets) {
+        const update = (task as DownloadTask).modelUpdate
+        if (update) {
+          if (!handledUpdates.has(update.id)) {
+            handledUpdates.add(update.id)
+            await runModelUpdateAction(update.id, action === 'pause' ? 'pause' : 'resume')
+          }
+          continue
+        }
         if (action === 'pause') await pauseDownload(task.taskId)
         else if (action === 'resume') await resumeDownload(task.taskId)
         else await retryDownload(task.taskId)
@@ -292,6 +314,7 @@ export default function DownloadsPage() {
     setBulkBusy('pause')
     try {
       await pauseAll()
+      for (const job of updates.filter(j => ['queued', 'downloading', 'verifying'].includes(j.phase))) await runModelUpdateAction(job.id, 'pause')
       pushToast('success', '已暂停全部任务')
     } catch (err) {
       pushToast('error', '暂停全部失败', toErrorText(err))
@@ -304,6 +327,7 @@ export default function DownloadsPage() {
     setBulkBusy('resume')
     try {
       await resumeAll()
+      for (const job of updates.filter(j => ['paused', 'blocked', 'failed'].includes(j.phase))) await runModelUpdateAction(job.id, 'resume')
       pushToast('success', '已继续全部可恢复任务')
     } catch (err) {
       pushToast('error', '继续全部失败', toErrorText(err))
@@ -315,10 +339,12 @@ export default function DownloadsPage() {
   const handleClearFinished = async () => {
     setBulkBusy('clear')
     try {
-      await clearFinished()
+      const removable = tasks.filter(task => !task.modelUpdate && isTerminalStatus(task.status)).map(task => task.taskId)
+      if (removable.length) await removeTasks(removable)
+      for (const job of updates.filter(j => ['completed', 'cancelled'].includes(j.phase))) await runModelUpdateAction(job.id, 'dismiss')
       useAppStore
         .getState()
-        .removeTasks(tasks.filter((task) => isTerminalStatus(task.status)).map((t) => t.taskId))
+        .removeTasks(removable)
       setClearOpen(false)
       pushToast('success', '已清除已结束的任务记录')
     } catch (err) {
@@ -338,7 +364,7 @@ export default function DownloadsPage() {
     <TaskRow
       key={task.taskId}
       task={task}
-      busy={pending.has(task.taskId)}
+      busy={pending.has(task.taskId) || Boolean(task.modelUpdate && tasks.some(other => other.modelUpdate?.id === task.modelUpdate?.id && pending.has(other.taskId)))}
       onPause={handlePause}
       onResume={handleResume}
       onCancel={handleCancelRequest}
@@ -353,7 +379,6 @@ export default function DownloadsPage() {
   return (
     <div className="h-full overflow-y-auto">
       <div className="page-container space-y-6 pb-8">
-        <ModelUpdatePanel />
         {snapshotStatus === 'error' ? (
           <ErrorBanner
             title="无法加载下载任务"
@@ -375,7 +400,7 @@ export default function DownloadsPage() {
           <StatCard
             label="总速度"
             value={totalSpeed > 0 ? formatSpeed(totalSpeed) : '0 B/s'}
-            hint={`${counts.running} 个任务并行下载`}
+            hint={`${counts.running} 个任务运行中`}
             icon={Gauge}
             tone="violet"
             loading={initialLoading}
@@ -424,7 +449,7 @@ export default function DownloadsPage() {
               variant="secondary"
               onClick={() => void handlePauseAll()}
               loading={bulkBusy === 'pause'}
-              disabled={counts.running + counts.queued === 0 || bulkBusy !== null}
+              disabled={pausableCount === 0 || bulkBusy !== null}
               leftIcon={<Pause className="h-3.5 w-3.5" />}
             >
               全部暂停
@@ -517,7 +542,9 @@ export default function DownloadsPage() {
                       <Button
                         size="sm"
                         variant="ghost"
-                        disabled={counts.running + counts.queued === 0 || batchBusy !== null}
+                        disabled={!batch.tasks.some(task => (task as DownloadTask).modelUpdate
+                          ? ['queued', 'downloading', 'verifying'].includes((task as DownloadTask).modelUpdate!.phase)
+                          : isRunningStatus(task.status) || task.status === 'queued') || batchBusy !== null}
                         loading={batchBusy === batch.key}
                         onClick={() => void handleBatch(batch, 'pause')}
                       >
@@ -620,9 +647,9 @@ export default function DownloadsPage() {
       {/* 取消下载确认 */}
       <ConfirmDialog
         open={cancelTarget !== null}
-        title="取消下载任务？"
+        title={cancelTarget?.modelUpdate ? '取消整批模型更新？' : '取消下载任务？'}
         description={
-          cancelTarget ? (
+          cancelTarget?.modelUpdate ? '取消该批次并清理新版暂存文件，原模型文件会保留。' : cancelTarget ? (
             <>
               将停止下载{' '}
               <span className="font-medium text-fg">{cancelTarget.fileName}</span>
@@ -638,7 +665,7 @@ export default function DownloadsPage() {
         }}
         onConfirm={() => void handleConfirmCancel()}
       >
-        <label className="flex cursor-pointer items-start gap-2 rounded-control border border-line bg-surface-2/60 px-3 py-2 text-body text-fg-secondary">
+        {!cancelTarget?.modelUpdate && <label className="flex cursor-pointer items-start gap-2 rounded-control border border-line bg-surface-2/60 px-3 py-2 text-body text-fg-secondary">
           <Checkbox
             checked={cancelDeletePartial}
             onChange={setCancelDeletePartial}
@@ -651,7 +678,7 @@ export default function DownloadsPage() {
               不勾选则保留断点数据，之后可继续下载。
             </span>
           </span>
-        </label>
+        </label>}
       </ConfirmDialog>
 
       {/* 清除已完成确认 */}

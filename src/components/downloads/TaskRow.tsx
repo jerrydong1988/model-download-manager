@@ -17,7 +17,7 @@ import {
   Trash2,
   X,
 } from '../icons'
-import type { DownloadTask } from '../../types'
+import type { QueueTask as DownloadTask } from '../../lib/downloadQueue'
 import {
   defaultRevisionFor,
   formatBytes,
@@ -165,6 +165,20 @@ export function TaskRow({
   )
 
   const actions = (() => {
+    if (task.modelUpdate) {
+      const phase = task.modelUpdate.phase
+      if (['queued', 'downloading', 'verifying'].includes(phase)) {
+        return iconButton('暂停整批更新', <Pause className="h-4 w-4" aria-hidden="true" />, () => onPause(task))
+      }
+      if (['paused', 'blocked', 'failed'].includes(phase)) {
+        return <>
+          {iconButton('继续整批更新', <Play className="h-4 w-4" aria-hidden="true" />, () => onResume(task))}
+          {iconButton('取消整批更新', <X className="h-4 w-4" aria-hidden="true" />, () => onCancel(task), { danger: true })}
+        </>
+      }
+      if (phase === 'cancelled') return iconButton('删除更新记录', <Trash2 className="h-4 w-4" aria-hidden="true" />, () => onRemove(task))
+      return null
+    }
     if (task.status === 'active' || task.status === 'pausing' || task.status === 'queued') {
       return (
         <>
@@ -269,6 +283,7 @@ export function TaskRow({
   return (
     <div
       role="listitem"
+      data-model-update={task.modelUpdate?.id}
       className={cx(
         'border-b border-line px-4 py-4 last:border-b-0',
         task.status === 'error' && 'bg-danger/5',
@@ -289,7 +304,7 @@ export function TaskRow({
             <p className="max-w-full truncate text-body font-medium text-fg" title={task.remotePath}>
               {task.fileName}
             </p>
-            <StatusBadge status={task.status} />
+            {task.modelUpdate ? <Badge tone={task.status === 'error' ? 'red' : 'blue'}>{task.modelUpdate.label}</Badge> : <StatusBadge status={task.status} />}
             {task.verifyStatus === 'pending' ? (
               <Badge tone="amber">正在校验</Badge>
             ) : null}
@@ -363,13 +378,13 @@ export function TaskRow({
                 {formatSpeed(task.speed)}
               </span>
             ) : null}
-            {running && totalKnown ? (
+            {running && totalKnown && (!task.modelUpdate || task.modelUpdate.phase === 'downloading') ? (
               <span className="inline-flex items-center gap-1">
                 <Clock className="h-3.5 w-3.5" aria-hidden="true" />
                 剩余 {eta}
               </span>
             ) : null}
-            {task.status === 'queued' ? <span>等待空闲并发槽…</span> : null}
+            {task.status === 'queued' ? <span>{task.modelUpdate?.label ?? '等待空闲并发槽…'}</span> : null}
             {task.status === 'pausing' ? <span className="text-warning">正在保存临时文件…</span> : null}
             {task.status === 'paused' ? (
               <span className="text-warning">已暂停 · 支持断点续传</span>

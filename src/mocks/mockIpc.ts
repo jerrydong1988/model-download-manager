@@ -428,9 +428,14 @@ export function createMockBridge(): MockBridge {
       case 'model_update_action': {
         const job = modelJobs[0]
         if (!job) throw new Error('更新任务不存在')
-        if (args?.action === 'cancel') job.phase = 'cancelled'
-        else if (args?.action === 'pause') job.phase = 'paused'
-        else { job.phase = 'downloading'; window.setTimeout(() => { if (job.phase === 'downloading') { job.downloaded = job.total; job.phase = 'completed' } }, 4000) }
+        if (args?.action === 'dismiss') modelJobs = []
+        else if (args?.action === 'cancel') { job.phase = 'cancelled'; job.speed = 0 }
+        else if (args?.action === 'pause') { job.phase = 'paused'; job.speed = 0 }
+        else {
+          job.phase = 'downloading'; job.speed = 8 * MB; job.currentFile = job.files[0]?.path ?? ''
+          if (job.files[0]) { job.files[0].downloaded = Math.round(job.files[0].size / 4); job.downloaded = job.files[0].downloaded }
+          if (params.get('holdModelUpdate') !== '1') window.setTimeout(() => { if (job.phase === 'downloading') { job.downloaded = job.total; job.speed = 0; job.phase = 'completed' } }, 4000)
+        }
         return result(undefined)
       }
       case 'inspect_repo_files': {

@@ -7,6 +7,7 @@ import BrowsePage from './pages/BrowsePage'
 import DownloadsPage from './pages/DownloadsPage'
 import LibraryPage from './pages/LibraryPage'
 import SettingsPage from './pages/SettingsPage'
+import { watchModelUpdates } from './store/modelUpdateStore'
 
 const PAGE_KEYS: PageKey[] = ['browse', 'downloads', 'library', 'settings']
 
@@ -36,7 +37,8 @@ export default function App() {
   useEffect(() => {
     const state = useAppStore.getState()
     const cleanup = state.connectEvents()
-    return cleanup
+    const cleanupUpdates = watchModelUpdates()
+    return () => { cleanup(); cleanupUpdates() }
   }, [])
 
   // 轻量 hash 路由，刷新/前进后退保持页面。

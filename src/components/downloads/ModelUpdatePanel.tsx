@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react'
-import { listModelUpdates, modelUpdateAction, type ModelUpdate } from '../../lib/modelUpdates'
-import { formatBytes } from '../../lib/format'
+import { useState } from 'react'
+import type { ModelUpdate } from '../../lib/modelUpdates'
+import { useModelUpdateStore, runModelUpdateAction } from '../../store/modelUpdateStore'
+import { formatBytes, formatSpeed, formatEta } from '../../lib/format'
 import { SOURCE_LABEL } from '../../lib/labels'
 import { toErrorText } from '../../lib/ipc'
 import { useAppStore } from '../../store/appStore'
@@ -12,31 +13,12 @@ const LABEL: Record<ModelUpdate['phase'], string> = {
   failed: '失败', completed: '更新完成', cancelled: '已取消',
 }
 export function ModelUpdatePanel() {
-  const [jobs, setJobs] = useState<ModelUpdate[]>([])
+  const jobs = useModelUpdateStore(s => s.jobs)
   const [busy, setBusy] = useState(false)
   const pushToast = useAppStore(s => s.pushToast)
-  useEffect(() => {
-    let active = true
-    let lastCompleted = ''
-    const poll = async () => {
-      try {
-        const next = await listModelUpdates()
-        if (!active) return
-        setJobs(next)
-        const completed = next.find(j => j.phase === 'completed')?.id
-        if (completed && completed !== lastCompleted) {
-          lastCompleted = completed
-          await useAppStore.getState().loadSnapshot(true)
-        }
-      } catch { /* App bootstrap and shutdown can briefly interrupt IPC. */ }
-    }
-    void poll()
-    const timer = window.setInterval(() => void poll(), 1500)
-    return () => { active = false; window.clearInterval(timer) }
-  }, [])
   const act = async (id: string, action: 'pause' | 'resume' | 'cancel') => {
     setBusy(true)
-    try { await modelUpdateAction(id, action); setJobs(await listModelUpdates()) }
+    try { await runModelUpdateAction(id, action) }
     catch (e) { pushToast('error', '模型更新', toErrorText(e)) }
     finally { setBusy(false) }
   }
@@ -53,7 +35,7 @@ export function ModelUpdatePanel() {
           </>}
         </div>
       </div>
-      <p role="status" className="mt-2 break-all text-fg-secondary">{job.currentFile} · {formatBytes(job.downloaded)} / {formatBytes(job.total)}</p>
+      <p role="status" className="mt-2 break-all text-fg-secondary">{job.currentFile} · {formatBytes(job.downloaded)} / {formatBytes(job.total)}{job.phase === 'downloading' && <> · {formatSpeed(job.speed ?? 0)} · 剩余 {formatEta(Math.max(0, job.total - job.downloaded), job.speed ?? 0)}</>}</p>
       {job.error && <p role="alert" className="mt-2 text-danger">{job.error}</p>}
     </section>
   })}</>

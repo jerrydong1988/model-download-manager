@@ -35,6 +35,10 @@ pub enum Phase {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateFile {
+    #[serde(default)]
+    pub downloaded: u64,
+    #[serde(default)]
+    pub transfer_total: u64,
     pub reuse: bool,
     pub path: String,
     pub target: PathBuf,
@@ -49,6 +53,8 @@ pub struct UpdateFile {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelUpdate {
+    #[serde(default)]
+    pub speed: u64,
     #[serde(default)]
     pub commit_started: bool,
     #[serde(default)]
@@ -106,6 +112,27 @@ impl UpdateStore {
         let path = data.join("model-updates.json");
         let mut jobs: Vec<ModelUpdate> = util::read_json_opt(&path).unwrap_or_default();
         for job in &mut jobs {
+            job.speed = 0;
+            for index in 0..job.files.len() {
+                let ready = job.ready(index);
+                let part = util::with_suffix(&ready, ".part");
+                let meta = util::with_suffix(&ready, ".part.json");
+                let file = &mut job.files[index];
+                file.downloaded = if file.reuse || job.phase == Phase::Completed {
+                    file.transfer_total.max(file.size)
+                } else {
+                    ready
+                        .metadata()
+                        .map(|m| m.len())
+                        .unwrap_or_else(|_| download::read_part_progress(&part, &meta).downloaded)
+                };
+            }
+            job.downloaded = job
+                .files
+                .iter()
+                .filter(|f| !f.reuse && !f.remove)
+                .map(|f| f.downloaded)
+                .sum();
             job.phase = match job.phase {
                 Phase::Planned => Phase::Cancelled,
                 Phase::Downloading | Phase::Verifying if auto_resume => Phase::Queued,
@@ -141,6 +168,9 @@ impl UpdateStore {
             .find(|j| j.id == id)
             .ok_or("更新任务不存在")?;
         change(job);
+        if job.phase != Phase::Downloading {
+            job.speed = 0;
+        }
         let result = job.clone();
         util::atomic_write_json(&self.path, &*jobs)?;
         Ok(result)
@@ -153,9 +183,28 @@ impl UpdateStore {
                     .any(|f| util::task_paths_conflict(&f.target, path))
         })
     }
-    fn progress(&self, id: &str, downloaded: u64) {
+    fn progress(&self, id: &str, index: usize, downloaded: u64, total: u64, speed: u64) {
         if let Some(job) = self.jobs.lock().unwrap().iter_mut().find(|j| j.id == id) {
-            job.downloaded = downloaded;
+            if job.phase != Phase::Downloading {
+                return;
+            }
+            if let Some(file) = job.files.get_mut(index) {
+                file.downloaded = downloaded;
+                file.transfer_total = total;
+            }
+            job.speed = speed;
+            job.downloaded = job
+                .files
+                .iter()
+                .filter(|f| !f.reuse && !f.remove)
+                .map(|f| f.downloaded)
+                .sum();
+            job.total = job
+                .files
+                .iter()
+                .filter(|f| !f.reuse && !f.remove)
+                .map(|f| f.transfer_total.max(f.size))
+                .sum();
         }
     }
 }
@@ -284,6 +333,8 @@ pub fn prepare(
             continue;
         }
         files.push(UpdateFile {
+            downloaded: 0,
+            transfer_total: 0,
             reuse: sha256.is_some() && sha256 == old_sha256,
             path,
             target,
@@ -329,6 +380,8 @@ pub fn prepare(
             continue;
         }
         files.push(UpdateFile {
+            downloaded: 0,
+            transfer_total: 0,
             reuse: false,
             path: task.remote_path.clone(),
             old_sha256: digest_if_exists(&target)?,
@@ -345,6 +398,7 @@ pub fn prepare(
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
     let job = ModelUpdate {
+        speed: 0,
         commit_started: false,
         committed: false,
         id: uuid::Uuid::new_v4().to_string(),
@@ -420,6 +474,14 @@ fn cleanup(job: &ModelUpdate) -> Result<(), String> {
 
 pub fn action(state: &AppState, id: &str, action: &str) -> Result<(), String> {
     let job = state.model_updates.get(id)?;
+    if action == "dismiss" {
+        if !job.terminal() {
+            return Err("更新尚未结束，无法清理记录".into());
+        }
+        let mut jobs = state.model_updates.jobs.lock().unwrap();
+        jobs.retain(|j| j.id != id);
+        return util::atomic_write_json(&state.model_updates.path, &*jobs);
+    }
     if job.terminal() {
         return Ok(());
     }
@@ -641,13 +703,20 @@ fn publish(state: &AppState, job: &ModelUpdate) -> Result<(), String> {
 struct ProgressSink {
     state: Arc<AppState>,
     id: String,
-    base: u64,
+    index: usize,
 }
 impl util::EventSink for ProgressSink {
     fn emit(&self, event: &str, payload: serde_json::Value) {
         if event == "download-progress" {
             if let Some(n) = payload.get("downloaded").and_then(|n| n.as_u64()) {
-                self.state.model_updates.progress(&self.id, self.base + n);
+                let speed = payload.get("speed").and_then(|v| v.as_u64()).unwrap_or(0);
+                let total = payload
+                    .get("totalSize")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                self.state
+                    .model_updates
+                    .progress(&self.id, self.index, n, total, speed);
             }
         }
     }
@@ -710,7 +779,6 @@ async fn execute(
     if util::disk_space(&job.save_dir)?.free_bytes < remaining {
         return Err("磁盘空间不足以暂存新版文件，请释放空间后继续".into());
     }
-    let mut base = 0;
     for i in 0..job.files.len() {
         if job.files[i].remove || job.files[i].reuse {
             continue;
@@ -732,7 +800,7 @@ async fn execute(
         let sink = ProgressSink {
             state: state.clone(),
             id: job.id.clone(),
-            base,
+            index: i,
         };
         let outcome = download::transfer_auto(
             download::TransferContext {
@@ -791,7 +859,6 @@ async fn execute(
         state
             .model_updates
             .change(&job.id, |j| j.files[i].staged_sha256 = Some(actual))?;
-        base += std::fs::metadata(&ready).map_err(|e| e.to_string())?.len();
     }
     if control.is_paused() {
         state
@@ -990,6 +1057,79 @@ mod tests {
     fn hash(bytes: &[u8]) -> String {
         use sha2::{Digest, Sha256};
         format!("{:x}", Sha256::digest(bytes))
+    }
+
+    #[test]
+    fn per_file_progress_and_speed_are_reported_and_reset_on_pause() {
+        let f = Fixture::new();
+        let job = f.plan(
+            &[("a.gguf", b"aaaa"), ("b.gguf", b"bbbb")],
+            &["a.gguf".into(), "b.gguf".into()],
+        );
+        f.state
+            .model_updates
+            .change(&job.id, |j| {
+                j.phase = Phase::Downloading;
+                j.current_file = "a.gguf".into();
+            })
+            .unwrap();
+        f.state.model_updates.progress(&job.id, 0, 2, 4, 4096);
+        let active = f.state.model_updates.get(&job.id).unwrap();
+        assert_eq!(active.files[0].downloaded, 2);
+        assert_eq!(active.files[1].downloaded, 0);
+        assert_eq!(active.downloaded, 2);
+        assert_eq!(active.total, 8);
+        assert_eq!(active.speed, 4096);
+        f.state
+            .model_updates
+            .change(&job.id, |j| j.phase = Phase::Paused)
+            .unwrap();
+        assert_eq!(f.state.model_updates.get(&job.id).unwrap().speed, 0);
+    }
+
+    #[test]
+    fn legacy_update_journal_restores_per_file_progress_from_disk() {
+        let f = Fixture::new();
+        let job = f.plan(
+            &[("a.gguf", b"aaaa"), ("b.gguf", b"bbbb")],
+            &["a.gguf".into(), "b.gguf".into()],
+        );
+        std::fs::create_dir_all(job.staging()).unwrap();
+        std::fs::write(job.ready(0), b"aaaa").unwrap();
+        let part = util::with_suffix(&job.ready(1), ".part");
+        std::fs::write(&part, b"bb").unwrap();
+        util::atomic_write_json(
+            &util::with_suffix(&part, ".json"),
+            &download::PartMeta {
+                etag: Some("\"new\"".into()),
+                total: 4,
+                repo_id: job.repo_id.clone(),
+                remote_path: "b.gguf".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut legacy = serde_json::to_value(&job).unwrap();
+        legacy.as_object_mut().unwrap().remove("speed");
+        legacy["phase"] = serde_json::json!("downloading");
+        for file in legacy["files"].as_array_mut().unwrap() {
+            file.as_object_mut().unwrap().remove("downloaded");
+            file.as_object_mut().unwrap().remove("transferTotal");
+        }
+        util::atomic_write_json(&f.state.model_updates.path, &vec![legacy]).unwrap();
+        let reopened = UpdateStore::open(&f.state.data_dir, true)
+            .get(&job.id)
+            .unwrap();
+        assert_eq!(
+            reopened
+                .files
+                .iter()
+                .map(|f| f.downloaded)
+                .collect::<Vec<_>>(),
+            vec![4, 2]
+        );
+        assert_eq!(reopened.speed, 0);
+        assert_eq!(reopened.phase, Phase::Queued);
     }
 
     #[test]

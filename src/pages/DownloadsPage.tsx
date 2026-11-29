@@ -35,6 +35,7 @@ import {
 import { useAppStore } from '../store/appStore'
 import { APP_REFRESH_PAGE_EVENT } from '../components/layout/useGlobalShortcuts'
 import { TaskRow } from '../components/downloads/TaskRow'
+import { ModelUpdatePanel } from '../components/downloads/ModelUpdatePanel'
 import { Button } from '../components/ui/Button'
 import { Checkbox } from '../components/ui/Checkbox'
 import { ConfirmDialog } from '../components/ui/ConfirmDialog'
@@ -352,6 +353,7 @@ export default function DownloadsPage() {
   return (
     <div className="h-full overflow-y-auto">
       <div className="page-container space-y-6 pb-8">
+        <ModelUpdatePanel />
         {snapshotStatus === 'error' ? (
           <ErrorBanner
             title="无法加载下载任务"

@@ -103,6 +103,7 @@ impl TaskControl {
 
 /// 全局应用状态（`tauri::Builder::manage` 注册）。
 pub struct AppState {
+    pub model_updates: crate::model_updates::UpdateStore,
     pub digests: crate::integrity::DigestCache,
     /// Serialize enqueue validation and insertion, including physical output-path ownership.
     pub enqueue_lock: Mutex<()>,
@@ -138,6 +139,7 @@ impl AppState {
         });
         let limiter = Arc::new(BandwidthLimiter::new(settings.bandwidth_limit));
         Self {
+            model_updates: crate::model_updates::UpdateStore::open(&data_dir, settings.auto_resume),
             digests: crate::integrity::DigestCache::open(&data_dir),
             enqueue_lock: Mutex::new(()),
             data_dir,
@@ -382,6 +384,7 @@ impl AppState {
     ) -> Result<Vec<String>, String> {
         use std::path::Path;
         let _enqueue = self.enqueue_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.model_updates.reserves(target) { return Err("模型更新期间无法删除目标文件".into()); }
         let key = util::task_path_key(target);
         let mut tasks = self.tasks_guard();
         if let Some(task) = tasks.iter().find(|task| {

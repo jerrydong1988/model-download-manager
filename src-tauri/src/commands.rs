@@ -104,6 +104,39 @@ pub async fn inspect_repo_files(
 }
 
 /// 命令 4：批量新建下载任务。
+#[tauri::command(rename_all = "camelCase")]
+pub async fn prepare_model_update(
+    state: tauri::State<'_, Arc<AppState>>, source: Source, repo_id: String,
+    revision: String, save_dir: String, paths: Vec<String>,
+) -> Result<crate::model_updates::ModelUpdate, String> {
+    let state = state.inner().clone();
+    let settings = state.current_settings();
+    let repo_id = util::sanitize_repo_id(&repo_id)?;
+    let revision = util::sanitize_remote_path(&revision)?;
+    let mut download_revision = revision.clone();
+    if source == Source::Huggingface {
+        let url = format!("{}/api/models/{}/revision/{}", sources::endpoint(&settings,source),sources::encode_path(&repo_id),sources::encode_revision(&revision));
+        let response = sources::with_auth(state.current_client().get(url),&settings,source).send().await.map_err(|e|e.to_string())?;
+        let value: serde_json::Value = response.error_for_status().map_err(|e|e.to_string())?.json().await.map_err(|e|e.to_string())?;
+        download_revision = value.get("sha").and_then(|s|s.as_str()).filter(|s|s.len()==40 && s.bytes().all(|b|b.is_ascii_hexdigit())).ok_or("无法固定远端提交，请稍后重新检查")?.to_string();
+    }
+    let repo = sources::get_repo_detail(&state.current_client(),&settings,source,&repo_id,Some(&download_revision)).await?;
+    let endpoint = sources::endpoint(&settings,source).to_string();
+    tokio::task::spawn_blocking(move || crate::model_updates::prepare(&state,repo,revision,endpoint,&save_dir,&paths)).await.map_err(|e|e.to_string())?
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub fn list_model_updates(state: tauri::State<'_, Arc<AppState>>) -> Vec<crate::model_updates::ModelUpdate> { state.model_updates.list() }
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn model_update_action(state: tauri::State<'_, Arc<AppState>>, id: String, action: String) -> Result<(),String> {
+    let state = state.inner().clone(); let copy=state.clone();
+    tokio::task::spawn_blocking(move || crate::model_updates::action(&copy,&id,&action)).await.map_err(|e|e.to_string())??;
+    tauri::async_runtime::spawn(crate::model_updates::run_pending(state));
+    Ok(())
+}
+
+/// 命令 4：批量新建下载任务。
 ///
 /// 注意：自 P2a 起本命令**逐条校验、非法项被跳过**（仅当整批全部非法时返回首个中文
 /// 错误，前端 toast 可提示）；返回值仍为契约规定的「实际新建的任务列表」。
@@ -310,6 +343,7 @@ fn delete_local_file_impl(
     remove_task: bool,
 ) -> Result<(), String> {
     let target = PathBuf::from(path);
+    if state.model_updates.reserves(&target) { return Err("目标正在进行模型更新".into()); }
     if !target.exists() {
         return Err(format!("文件不存在：{path}"));
     }

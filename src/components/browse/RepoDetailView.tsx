@@ -34,6 +34,7 @@ import {
   quantChoices,
   samePathSet,
   shardChoices,
+  shardOf,
 } from '../../lib/fileSelection'
 import { defaultRevisionFor, formatBytes } from '../../lib/format'
 import { isTerminalStatus } from '../../lib/labels'
@@ -54,6 +55,8 @@ import { RepoDetailHeader } from './RepoDetailHeader'
 import { useLocalRepoFiles } from './useLocalRepoFiles'
 import { RevisionSelector } from './RevisionSelector'
 import { FileTable } from './FileTable'
+import { ModelUpdateDialog } from './ModelUpdateDialog'
+import { ModelUpdatePanel } from '../downloads/ModelUpdatePanel'
 
 type LoadStatus = 'loading' | 'ready' | 'error'
 type KindFilter = 'all' | FileKind
@@ -108,6 +111,7 @@ export function RepoDetailView({
   const pushToast = useAppStore((state) => state.pushToast)
 
   const [detail, setDetail] = useState<RepoDetail | null>(null)
+  const [updatePaths, setUpdatePaths] = useState<string[] | null>(null)
   const [status, setStatus] = useState<LoadStatus>('loading')
   const [error, setError] = useState('')
   const [manualSelection, setSelected] = useState<Set<string> | null>(null)
@@ -267,6 +271,11 @@ export function RepoDetailView({
     [repo.source, taskMap, local.matches],
   )
   const occupied = useCallback((file: RepoFile) => Boolean(resolveState(file)?.disabled), [resolveState])
+  const updateCandidates = detail?.files.filter(file => {
+    if (resolveState(file)?.updateAction && local.matches.get(file.path)?.status !== 'present') return true
+    const group = shardOf(file.path)?.groupId
+    return group && !taskMap.has(file.path) && [...taskMap.values()].some(task => task.status === 'completed' && shardOf(task.remotePath)?.groupId === group)
+  }).map(file => file.path) ?? []
   const selected = useMemo(() => {
     if (!detail || local.inspecting) return new Set<string>()
     if (!manualSelection) return new Set(defaultSelectedPaths(detail.files, occupied))
@@ -457,6 +466,8 @@ export function RepoDetailView({
 
   return (
     <div className="repo-detail flex h-full min-h-0 flex-col overflow-y-auto">
+      {updatePaths && detail && <ModelUpdateDialog repo={detail} saveDir={saveDir} paths={updatePaths} matches={local.matches} onClose={() => setUpdatePaths(null)} />}
+      <div className="px-6"><ModelUpdatePanel /></div>
       <div className="shrink-0 border-b border-line bg-surface">
         <div className="workspace-inset py-3">
           <div className="mb-2 flex items-center justify-between gap-3">
@@ -542,6 +553,11 @@ export function RepoDetailView({
                   />
                 }
               />
+              {updateCandidates.length > 0 && <Button
+                variant="secondary" size="sm" className="mt-3" disabled={local.inspecting}
+                onClick={() => setUpdatePaths(updateCandidates)}>
+                更新已下载文件
+              </Button>}
               {revisionsError ? (
                 <p className="mt-2 flex flex-wrap items-center gap-2 rounded-control border border-line bg-surface-2/60 px-2.5 py-1.5 text-meta text-fg-secondary">
                   分支 / 标签列表加载失败，仍可自定义 revision：
@@ -695,6 +711,7 @@ export function RepoDetailView({
             </div>
 
             <FileTable
+              onUpdate={(path) => setUpdatePaths([path])}
               files={filteredFiles}
               selected={selected}
               resolveState={resolveState}

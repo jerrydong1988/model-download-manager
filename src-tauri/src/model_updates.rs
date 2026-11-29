@@ -197,9 +197,9 @@ fn safe_path(root: &Path, target: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn digest_if_exists(state: &AppState, path: &Path) -> Result<Option<String>, String> {
+fn digest_if_exists(path: &Path) -> Result<Option<String>, String> {
     match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() => state.digests.digest(path).map(Some),
+        Ok(meta) if meta.is_file() => integrity::sha256_file(path).map(Some),
         Ok(_) => Err(format!("目标不是普通文件：{}", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.to_string()),
@@ -273,7 +273,7 @@ pub fn prepare(
         {
             return Err(format!("{path} 正在下载或等待校验，请先处理原任务"));
         }
-        let old_sha256 = digest_if_exists(state, &target)?;
+        let old_sha256 = digest_if_exists(&target)?;
         let sha256 = file.sha256.as_deref().and_then(integrity::normalize_sha256);
         if sha256.is_some()
             && old_sha256 == sha256
@@ -331,7 +331,7 @@ pub fn prepare(
         files.push(UpdateFile {
             reuse: false,
             path: task.remote_path.clone(),
-            old_sha256: digest_if_exists(state, &target)?,
+            old_sha256: digest_if_exists(&target)?,
             target,
             size: 0,
             sha256: None,
@@ -474,11 +474,11 @@ fn rollback(state: &AppState, job: &ModelUpdate) -> Result<(), String> {
         }
         let backup = job.backup(i);
         if backup.exists() {
-            if digest_if_exists(state, &backup)? != file.old_sha256 {
+            if digest_if_exists(&backup)? != file.old_sha256 {
                 return Err("回滚文件已变化，请保留现场".into());
             }
             if file.target.exists() {
-                if digest_if_exists(state, &file.target)? != file.staged_sha256 {
+                if digest_if_exists(&file.target)? != file.staged_sha256 {
                     return Err("目标文件已被外部修改，请保留现场".into());
                 }
                 std::fs::rename(&file.target, job.ready(i)).map_err(|e| e.to_string())?;
@@ -490,7 +490,7 @@ fn rollback(state: &AppState, job: &ModelUpdate) -> Result<(), String> {
             && file.target.exists()
             && !job.ready(i).exists()
         {
-            if digest_if_exists(state, &file.target)? != file.staged_sha256 {
+            if digest_if_exists(&file.target)? != file.staged_sha256 {
                 return Err("新增目标文件已变化".into());
             }
             std::fs::rename(&file.target, job.ready(i)).map_err(|e| e.to_string())?;
@@ -532,16 +532,13 @@ fn publish(state: &AppState, job: &ModelUpdate) -> Result<(), String> {
     paths_valid(job)?;
     let _enqueue = state.enqueue_lock.lock().unwrap();
     for (i, file) in job.files.iter().enumerate() {
-        if digest_if_exists(state, &file.target)? != file.old_sha256 {
+        if digest_if_exists(&file.target)? != file.old_sha256 {
             return Err(format!(
                 "{} 在确认后发生变化，请取消更新并重新检查",
                 file.path
             ));
         }
-        if !file.remove
-            && !file.reuse
-            && digest_if_exists(state, &job.ready(i))? != file.staged_sha256
-        {
+        if !file.remove && !file.reuse && digest_if_exists(&job.ready(i))? != file.staged_sha256 {
             return Err("新版暂存文件已变化".into());
         }
     }
@@ -569,7 +566,7 @@ fn publish(state: &AppState, job: &ModelUpdate) -> Result<(), String> {
             if file.reuse {
                 continue;
             }
-            if digest_if_exists(state, &file.target)? != file.old_sha256 {
+            if digest_if_exists(&file.target)? != file.old_sha256 {
                 return Err(format!("{} 在替换前发生变化", file.path));
             }
             if file.old_sha256.is_some() {
@@ -779,9 +776,8 @@ async fn execute(
         state
             .model_updates
             .change(&job.id, |j| j.phase = Phase::Verifying)?;
-        let state2 = state.clone();
         let ready2 = ready.clone();
-        let actual = tokio::task::spawn_blocking(move || state2.digests.digest(&ready2))
+        let actual = tokio::task::spawn_blocking(move || integrity::sha256_file(&ready2))
             .await
             .map_err(|e| e.to_string())??;
         if file.sha256.as_ref().is_some_and(|h| h != &actual) {
@@ -1036,6 +1032,9 @@ mod tests {
         let entries = [("model.gguf", b"new!".as_slice())];
         let mut job = f.plan(&entries, &["model.gguf".into()]);
         f.stage(&mut job, &entries);
+        // A cache entry may have the same coarse Windows timestamp after an
+        // equal-length rewrite. Destructive publication must read bytes again.
+        f.state.digests.digest(&f.target("model.gguf")).unwrap();
         f.put("model.gguf", b"user");
         assert!(publish(&f.state, &job).is_err());
         action(&f.state, &job.id, "cancel").unwrap();

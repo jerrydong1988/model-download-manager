@@ -410,7 +410,7 @@ interface RevisionList {
 - 不实现任意 URL 下载（只允许两个来源 + 固定 URL 模板）。
 
 
-### 模型权重更新（v0.6.0）
+### 模型权重更新（v0.6.1）
 
 - `prepare_model_update({source, repoId, revision, saveDir, paths})` 从后端重新获取清单，HF 固定具体提交，比较真实本地摘要并扩展整组分片，返回待确认的 ModelUpdate。模型文件占用与旧分片清理范围在计划中确定。
 - `list_model_updates()` 返回持久化的计划和执行状态。

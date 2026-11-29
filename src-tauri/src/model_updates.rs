@@ -1177,6 +1177,27 @@ mod tests {
         assert!(!reopened.reserves(&f.target("model.gguf")));
     }
 
+    #[tokio::test]
+    async fn insufficient_space_keeps_old_file_without_starting_transfer() {
+        let f = Fixture::new();
+        f.put("model.gguf", b"old!");
+        let job = f.plan(&[("model.gguf", b"new!")], &["model.gguf".into()]);
+        f.state
+            .model_updates
+            .change(&job.id, |j| {
+                j.endpoint = sources::endpoint(&f.state.current_settings(), j.source).to_string();
+                j.files[0].size = u64::MAX / 2;
+                j.total = u64::MAX / 2;
+            })
+            .unwrap();
+        action(&f.state, &job.id, "start").unwrap();
+        run_pending(f.state.clone()).await;
+        let result = f.state.model_updates.get(&job.id).unwrap();
+        assert_eq!(result.phase, Phase::Blocked);
+        assert!(result.error.unwrap().contains("磁盘空间不足"));
+        assert_eq!(std::fs::read(f.target("model.gguf")).unwrap(), b"old!");
+    }
+
     // Tiny HTTP fixture supports the real Range downloader, including its 16 MiB
     // segmented threshold. At most 40 MiB of disposable files exist in this test.
     #[tokio::test]
@@ -1191,6 +1212,8 @@ mod tests {
             let base = format!("http://{}", listener.local_addr().unwrap());
             let stop = Arc::new(AtomicBool::new(false));
             let quit = stop.clone();
+            let resumed = Arc::new(AtomicBool::new(false));
+            let saw_resume = resumed.clone();
             let data = bytes.clone();
             let server = std::thread::spawn(move || {
                 while !quit.load(Ordering::SeqCst) {
@@ -1198,6 +1221,7 @@ mod tests {
                         std::thread::sleep(std::time::Duration::from_millis(5));
                         continue;
                     };
+                    stream.set_nonblocking(false).unwrap();
                     stream
                         .set_read_timeout(Some(std::time::Duration::from_secs(3)))
                         .unwrap();
@@ -1211,6 +1235,9 @@ mod tests {
                         req.extend_from_slice(&chunk[..n]);
                     }
                     let request = String::from_utf8_lossy(&req);
+                    if request.to_ascii_lowercase().contains("range: bytes=64-") {
+                        saw_resume.store(true, Ordering::SeqCst);
+                    }
                     let body;
                     let mut status = "200 OK";
                     let mut extra = String::new();
@@ -1247,6 +1274,18 @@ mod tests {
             settings.connections_per_file = 4;
             // Settings setter is the same one used by the application.
             f.state.save_settings(settings).unwrap();
+            let probe = f
+                .state
+                .current_client()
+                .get(format!("{base}/api/v1/models/org/model/repo/files"))
+                .send()
+                .await
+                .expect("fixture metadata endpoint must respond");
+            assert!(probe.status().is_success());
+            let _: serde_json::Value = probe
+                .json()
+                .await
+                .expect("fixture metadata response must be JSON");
             let repo = f.repo(&[("model.gguf", bytes.as_slice())]);
             let job = prepare(
                 &f.state,
@@ -1257,8 +1296,27 @@ mod tests {
                 &["model.gguf".into()],
             )
             .unwrap();
+            if size == 128 {
+                std::fs::create_dir_all(job.staging()).unwrap();
+                std::fs::write(util::with_suffix(&job.ready(0), ".part"), &bytes[..64]).unwrap();
+                let meta = download::PartMeta {
+                    etag: Some("\"fixture-new\"".into()),
+                    total: 128,
+                    repo_id: "org/model".into(),
+                    remote_path: "model.gguf".into(),
+                    ..Default::default()
+                };
+                util::atomic_write_json(&util::with_suffix(&job.ready(0), ".part.json"), &meta)
+                    .unwrap();
+            }
             action(&f.state, &job.id, "start").unwrap();
             run_pending(f.state.clone()).await;
+            if size == 128 {
+                assert!(
+                    resumed.load(Ordering::SeqCst),
+                    "the new-version partial must resume rather than restart"
+                );
+            }
             drop(_server);
             let result = f.state.model_updates.get(&job.id).unwrap();
             assert_eq!(result.phase, Phase::Completed, "{:?}", result.error);

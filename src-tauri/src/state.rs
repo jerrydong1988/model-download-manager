@@ -103,6 +103,7 @@ impl TaskControl {
 
 /// 全局应用状态（`tauri::Builder::manage` 注册）。
 pub struct AppState {
+    pub origins: crate::library_origins::OriginStore,
     pub model_updates: crate::model_updates::UpdateStore,
     pub digests: crate::integrity::DigestCache,
     /// Serialize enqueue validation and insertion, including physical output-path ownership.
@@ -140,6 +141,7 @@ impl AppState {
         let limiter = Arc::new(BandwidthLimiter::new(settings.bandwidth_limit));
         Self {
             model_updates: crate::model_updates::UpdateStore::open(&data_dir, settings.auto_resume),
+            origins: crate::library_origins::OriginStore::new(&data_dir),
             digests: crate::integrity::DigestCache::open(&data_dir),
             enqueue_lock: Mutex::new(()),
             data_dir,
@@ -355,10 +357,11 @@ impl AppState {
             let mut guard = self.tasks_guard();
             if let Some(task) = guard
                 .iter()
-                .find(|task| task_ids.contains(&task.task_id) && !task.is_terminal())
+                .find(|task| task_ids.contains(&task.task_id) && (!task.is_terminal() || task.verify_status == crate::models::VerifyStatus::Pending))
             {
                 return Err(format!("任务「{}」尚未结束，无法删除记录", task.file_name));
             }
+            self.origins.record_tasks(&guard)?;
             guard.retain(|task| {
                 let matched = task_ids.iter().any(|id| id == &task.task_id);
                 if matched {
@@ -491,6 +494,11 @@ impl AppState {
         let _write = self.persist_lock.lock().unwrap_or_else(|err| err.into_inner());
         self.dirty.store(false, Ordering::SeqCst);
         let tasks = self.tasks_snapshot();
+        // A damaged source index must not prevent the download queue from saving
+        // or the app from starting. History removal requires a successful sync.
+        if let Err(error) = self.origins.record_tasks(&tasks) {
+            eprintln!("保存权重来源记录失败：{error}");
+        }
         let result = util::atomic_write_json(&self.tasks_path(), &PersistedTasks::new(tasks));
         if result.is_err() {
             self.dirty.store(true, Ordering::SeqCst);

@@ -103,11 +103,18 @@ pub async fn inspect_repo_files(
     .map_err(|e| format!("检查本地文件失败：{e}"))
 }
 
-/// 命令 4：批量新建下载任务。
+/// Freeze the selected upstream manifest before preparing the replacement.
 #[tauri::command(rename_all = "camelCase")]
 pub async fn prepare_model_update(
-    state: tauri::State<'_, Arc<AppState>>, source: Source, repo_id: String,
-    revision: String, save_dir: String, paths: Vec<String>,
+    state: tauri::State<'_, Arc<AppState>>,
+    source: Source,
+    repo_id: String,
+    revision: String,
+    save_dir: String,
+    paths: Vec<String>,
+    library_paths: Option<Vec<String>>,
+    original_source: Option<Source>,
+    original_revision: Option<String>,
 ) -> Result<crate::model_updates::ModelUpdate, String> {
     let state = state.inner().clone();
     let settings = state.current_settings();
@@ -115,14 +122,121 @@ pub async fn prepare_model_update(
     let revision = util::sanitize_remote_path(&revision)?;
     let mut download_revision = revision.clone();
     if source == Source::Huggingface {
-        let url = format!("{}/api/models/{}/revision/{}", sources::endpoint(&settings,source),sources::encode_path(&repo_id),sources::encode_revision(&revision));
-        let response = sources::with_auth(state.current_client().get(url),&settings,source).send().await.map_err(|e|e.to_string())?;
-        let value: serde_json::Value = response.error_for_status().map_err(|e|e.to_string())?.json().await.map_err(|e|e.to_string())?;
-        download_revision = value.get("sha").and_then(|s|s.as_str()).filter(|s|s.len()==40 && s.bytes().all(|b|b.is_ascii_hexdigit())).ok_or("无法固定远端提交，请稍后重新检查")?.to_string();
+        let url = format!(
+            "{}/api/models/{}/revision/{}",
+            sources::endpoint(&settings, source),
+            sources::encode_path(&repo_id),
+            sources::encode_revision(&revision)
+        );
+        let response = sources::with_auth(state.current_client().get(url), &settings, source)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let value: serde_json::Value = response
+            .error_for_status()
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+        download_revision = value
+            .get("sha")
+            .and_then(|s| s.as_str())
+            .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or("无法固定远端提交，请稍后重新检查")?
+            .to_string();
     }
-    let repo = sources::get_repo_detail(&state.current_client(),&settings,source,&repo_id,Some(&download_revision)).await?;
-    let endpoint = sources::endpoint(&settings,source).to_string();
-    tokio::task::spawn_blocking(move || crate::model_updates::prepare(&state,repo,revision,endpoint,&save_dir,&paths)).await.map_err(|e|e.to_string())?
+    let repo = sources::get_repo_detail(
+        &state.current_client(),
+        &settings,
+        source,
+        &repo_id,
+        Some(&download_revision),
+    )
+    .await?;
+    let endpoint = sources::endpoint(&settings, source).to_string();
+    tokio::task::spawn_blocking(move || {
+        if let Some(local) = library_paths {
+            if local.is_empty() {
+                return Err("未选择本地权重".into());
+            }
+            let roots = library_scan_roots(&state.current_settings());
+            let root = crate::library::resolve_scan_path(std::path::Path::new(&save_dir), &roots)?;
+            let mapped = crate::library_origins::selected_origins(
+                &state,
+                &roots,
+                &local,
+                original_source.unwrap_or(source),
+                &repo_id,
+                original_revision.as_deref().unwrap_or(&revision),
+            )?;
+            crate::model_updates::prepare_for_targets(
+                &state,
+                repo,
+                revision,
+                endpoint,
+                &root.to_string_lossy(),
+                &paths,
+                &mapped,
+            )
+        } else {
+            crate::model_updates::prepare(&state, repo, revision, endpoint, &save_dir, &paths)
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn library_update_inventory(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Vec<crate::library_origins::InventoryFile>, String> {
+    let state = state.inner().clone();
+    let roots = library_scan_roots(&state.current_settings());
+    tokio::task::spawn_blocking(move || crate::library_origins::inventory(&state, &roots))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn bind_library_source(
+    state: tauri::State<'_, Arc<AppState>>,
+    path: String,
+    source: Source,
+    repo_id: String,
+    revision: String,
+    remote_path: String,
+) -> Result<(), String> {
+    let state = state.inner().clone();
+    let repo_id = util::sanitize_repo_id(&repo_id)?;
+    let revision = util::sanitize_remote_path(&revision)?;
+    let remote_path = util::sanitize_remote_path(&remote_path)?;
+    let detail = sources::get_repo_detail(
+        &state.current_client(),
+        &state.current_settings(),
+        source,
+        &repo_id,
+        Some(&revision),
+    )
+    .await?;
+    let remote = detail
+        .files
+        .into_iter()
+        .find(|f| f.path == remote_path)
+        .ok_or("该分支中找不到所选远端文件")?;
+    tokio::task::spawn_blocking(move || {
+        let roots = library_scan_roots(&state.current_settings());
+        crate::library_origins::associate(
+            &state,
+            &roots,
+            std::path::Path::new(&path),
+            source,
+            repo_id,
+            revision,
+            &remote,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command(rename_all = "camelCase")]

@@ -94,7 +94,8 @@ pub struct UpdateStore {
     path: PathBuf,
     jobs: Mutex<Vec<ModelUpdate>>,
     running: AtomicBool,
-    control: Mutex<Option<Arc<TaskControl>>>,
+    control: Mutex<Option<(String, Arc<TaskControl>)>>,
+    worker: tokio::sync::Mutex<()>,
 }
 
 struct RunningGuard<'a>(&'a AtomicBool);
@@ -146,6 +147,7 @@ impl UpdateStore {
             jobs: Mutex::new(jobs),
             running: AtomicBool::new(false),
             control: Mutex::new(None),
+            worker: tokio::sync::Mutex::new(()),
         }
     }
     pub fn list(&self) -> Vec<ModelUpdate> {
@@ -263,11 +265,40 @@ pub fn prepare(
     save_dir: &str,
     selected: &[String],
 ) -> Result<ModelUpdate, String> {
+    prepare_for_targets(
+        state,
+        repo,
+        requested_revision,
+        endpoint,
+        save_dir,
+        selected,
+        &[],
+    )
+}
+
+pub fn prepare_for_targets(
+    state: &AppState,
+    repo: RepoDetail,
+    requested_revision: String,
+    endpoint: String,
+    save_dir: &str,
+    selected: &[String],
+    mapped: &[crate::library_origins::Origin],
+) -> Result<ModelUpdate, String> {
     if selected.is_empty() {
         return Err("请选择需要更新的文件".into());
     }
     let root = dunce::canonicalize(save_dir).map_err(|e| format!("保存目录无效：{e}"))?;
     let mut paths: HashSet<String> = selected.iter().cloned().collect();
+    if mapped
+        .iter()
+        .map(|o| &o.remote_path)
+        .collect::<HashSet<_>>()
+        .len()
+        != mapped.len()
+    {
+        return Err("同一批次包含同一远端文件的多个本地副本，请分别更新".into());
+    }
     let groups: HashSet<String> = selected
         .iter()
         .filter_map(|p| shard(p).map(|s| s.0))
@@ -306,11 +337,31 @@ pub fn prepare(
             repo.source.default_revision(),
         )?
         .final_path;
-        let target = root.join(
+        let mut target = root.join(
             target
                 .strip_prefix(Path::new(save_dir))
                 .map_err(|_| "保存目录不匹配")?,
         );
+        if !mapped.is_empty() {
+            target = if let Some(origin) = mapped.iter().find(|o| o.remote_path == path) {
+                PathBuf::from(&origin.path)
+            } else {
+                let group = shard(&path).ok_or("未确认该文件的本地路径")?.0;
+                let sibling = mapped
+                    .iter()
+                    .find(|o| shard(&o.remote_path).is_some_and(|s| s.0 == group))
+                    .ok_or("缺少同组文件位置")?;
+                let new_path = Path::new(&sibling.path)
+                    .with_file_name(Path::new(&path).file_name().ok_or("分片文件名无效")?);
+                if new_path.exists() {
+                    return Err(format!(
+                        "新分片的目标路径已有未关联文件：{}",
+                        new_path.display()
+                    ));
+                }
+                new_path
+            };
+        }
         safe_path(&root, &target)?;
         let owners: Vec<_> = tasks
             .iter()
@@ -341,13 +392,42 @@ pub fn prepare(
             size: file.size,
             sha256,
             old_sha256,
-            old_source: owners.first().map(|t| t.source),
+            old_source: owners.first().map(|t| t.source).or_else(|| {
+                mapped
+                    .iter()
+                    .find(|o| o.remote_path == file.path)
+                    .map(|o| o.source)
+            }),
             remove: false,
             staged_sha256: None,
         });
     }
+    for origin in mapped {
+        if shard(&origin.remote_path).is_some_and(|s| groups.contains(&s.0))
+            && !repo.files.iter().any(|f| f.path == origin.remote_path)
+        {
+            let target = PathBuf::from(&origin.path);
+            safe_path(&root, &target)?;
+            files.push(UpdateFile {
+                path: origin.remote_path.clone(),
+                old_sha256: digest_if_exists(&target)?,
+                target,
+                old_source: Some(origin.source),
+                remove: true,
+                reuse: false,
+                size: 0,
+                sha256: None,
+                staged_sha256: None,
+                downloaded: 0,
+                transfer_total: 0,
+            });
+        }
+    }
     // Obsolete shards are retired only when a recorded file belongs to this exact local group.
     for task in &tasks {
+        if !mapped.is_empty() {
+            break;
+        }
         if task.repo_id != repo.id
             || !groups
                 .iter()
@@ -397,6 +477,13 @@ pub fn prepare(
         return Err("所选文件的内容已经一致".into());
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
+    let destinations: HashSet<_> = files
+        .iter()
+        .map(|f| util::task_path_key(&f.target))
+        .collect();
+    if destinations.len() != files.len() {
+        return Err("多个远端文件映射到同一本地路径，请检查来源关联".into());
+    }
     let job = ModelUpdate {
         speed: 0,
         commit_started: false,
@@ -418,8 +505,14 @@ pub fn prepare(
     };
     let _enqueue = state.enqueue_lock.lock().unwrap();
     let mut jobs = state.model_updates.jobs.lock().unwrap();
-    if jobs.iter().any(|j| !j.terminal()) {
-        return Err("已有模型更新任务，请在下载队列中继续或取消它".into());
+    if jobs.iter().filter(|j| !j.terminal()).any(|j| {
+        j.files.iter().any(|old| {
+            job.files
+                .iter()
+                .any(|new| util::task_paths_conflict(&new.target, &old.target))
+        })
+    }) {
+        return Err("选中的文件已有模型更新任务，请在队列中查看".into());
     }
     // Recheck task ownership after hashing, under the enqueue lock.
     if state.tasks_snapshot().iter().any(|t| {
@@ -473,6 +566,7 @@ fn cleanup(job: &ModelUpdate) -> Result<(), String> {
 }
 
 pub fn action(state: &AppState, id: &str, action: &str) -> Result<(), String> {
+    let active = state.model_updates.control.lock().unwrap();
     let job = state.model_updates.get(id)?;
     if action == "dismiss" {
         if !job.terminal() {
@@ -485,21 +579,20 @@ pub fn action(state: &AppState, id: &str, action: &str) -> Result<(), String> {
     if job.terminal() {
         return Ok(());
     }
+    let current = active.as_ref().filter(|(active_id, _)| active_id == id);
     if action == "pause" {
-        if let Some(control) = state.model_updates.control.lock().unwrap().as_ref() {
+        if let Some((_, control)) = current {
             control.set_paused(true);
+        } else if job.phase == Phase::Queued {
+            state
+                .model_updates
+                .change(id, |j| j.phase = Phase::Paused)?;
         }
         return Ok(());
     }
-    if state
-        .model_updates
-        .running
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
+    if current.is_some() {
         return Err("请等待当前步骤结束，下载时可先暂停".into());
     }
-    let _running = RunningGuard(&state.model_updates.running);
     paths_valid(&job)?;
     match action {
         "start" | "resume" => {
@@ -564,6 +657,19 @@ fn rollback(state: &AppState, job: &ModelUpdate) -> Result<(), String> {
     let old: Vec<DownloadTask> =
         util::read_json_opt(&archive).ok_or("更新历史缺失，无法恢复记录")?;
     replace_records(state, job, old)?;
+    let origin_archive = state
+        .data_dir
+        .join(format!("model-update-{}-origins.json", job.id));
+    if origin_archive.exists() {
+        let origins = util::read_json_opt(&origin_archive).ok_or("模型来源归档不可读")?;
+        state.origins.replace(
+            &job.files
+                .iter()
+                .map(|f| f.target.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            origins,
+        )?;
+    }
     state
         .model_updates
         .change(&job.id, |j| j.commit_started = false)?;
@@ -586,6 +692,7 @@ fn replace_records(
         .map(|t| t.task_id.clone())
         .collect();
     state.remove_tasks(&ids)?;
+    state.origins.record_tasks(&records)?;
     state.insert_tasks(records);
     state.persist_tasks()
 }
@@ -613,6 +720,22 @@ fn publish(state: &AppState, job: &ModelUpdate) -> Result<(), String> {
             })
         })
         .collect();
+    let origins = state.origins.snapshot()?;
+    let targets: HashSet<_> = job
+        .files
+        .iter()
+        .map(|f| util::task_path_key(&f.target))
+        .collect();
+    let previous: Vec<_> = origins
+        .into_values()
+        .filter(|o| targets.contains(&util::task_path_key(Path::new(&o.path))))
+        .collect();
+    util::atomic_write_json(
+        &state
+            .data_dir
+            .join(format!("model-update-{}-origins.json", job.id)),
+        &previous,
+    )?;
     util::atomic_write_json(
         &state
             .data_dir
@@ -688,6 +811,15 @@ fn publish(state: &AppState, job: &ModelUpdate) -> Result<(), String> {
         })
         .collect();
     replace_records(state, job, new)?;
+    let obsolete: Vec<_> = job
+        .files
+        .iter()
+        .filter(|f| f.remove)
+        .map(|f| f.target.to_string_lossy().into_owned())
+        .collect();
+    if !obsolete.is_empty() {
+        state.origins.replace(&obsolete, vec![])?;
+    }
     state.model_updates.change(&job.id, |j| {
         j.phase = Phase::Cleaning;
         j.committed = true;
@@ -925,31 +1057,32 @@ fn validate_manifest(job: &ModelUpdate, fresh: &RepoDetail) -> Result<(), String
 }
 
 pub async fn run_pending(state: Arc<AppState>) {
-    if state
-        .model_updates
-        .running
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return;
-    }
+    let _worker = state.model_updates.worker.lock().await;
+    state.model_updates.running.store(true, Ordering::SeqCst);
     let _running = RunningGuard(&state.model_updates.running);
-    if let Some(job) = state
-        .model_updates
-        .list()
-        .into_iter()
-        .find(|j| j.phase == Phase::Queued)
-    {
-        let control = TaskControl::new();
-        *state.model_updates.control.lock().unwrap() = Some(control.clone());
+    loop {
+        let (job, control) = {
+            let mut active = state.model_updates.control.lock().unwrap();
+            let Some(job) = state
+                .model_updates
+                .list()
+                .into_iter()
+                .find(|j| j.phase == Phase::Queued)
+            else {
+                break;
+            };
+            let control = TaskControl::new();
+            *active = Some((job.id.clone(), control.clone()));
+            (job, control)
+        };
         if let Err(error) = execute(state.clone(), job.clone(), control).await {
             let _ = state.model_updates.change(&job.id, |j| {
                 j.phase = Phase::Blocked;
                 j.error = Some(error);
             });
         }
+        *state.model_updates.control.lock().unwrap() = None;
     }
-    *state.model_updates.control.lock().unwrap() = None;
 }
 
 #[cfg(test)]
@@ -1130,6 +1263,134 @@ mod tests {
         );
         assert_eq!(reopened.speed, 0);
         assert_eq!(reopened.phase, Phase::Queued);
+    }
+
+    #[test]
+    fn persisted_origin_survives_cleared_history_and_restart() {
+        let f = Fixture::new();
+        f.put("old.gguf", b"original");
+        let req = DownloadRequest {
+            source: Source::Huggingface,
+            repo_id: "org/model".into(),
+            remote_path: "old.gguf".into(),
+            size: 8,
+            save_dir: f.root.join("models").to_string_lossy().into_owned(),
+            revision: Some("main".into()),
+            sha256: Some(hash(b"original")),
+        };
+        crate::queue::start_downloads(&f.state, vec![req], &Noop).unwrap();
+        f.state.persist_tasks().unwrap();
+        crate::queue::clear_finished(&f.state, &Noop).unwrap();
+        f.state.persist_tasks().unwrap();
+        let reopened = AppState::new(f.state.current_settings(), f.state.data_dir.clone());
+        crate::queue::recover(&Arc::new(reopened)).unwrap();
+        let store = crate::library_origins::OriginStore::new(&f.state.data_dir);
+        let saved = store.snapshot().unwrap();
+        let o = saved.values().next().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(o.source, Source::Huggingface);
+        assert_eq!(o.baseline_sha, Some(hash(b"original")));
+        assert!(f.state.tasks_snapshot().is_empty());
+    }
+
+    #[test]
+    fn unreadable_origin_index_does_not_block_loading_download_history() {
+        let f = Fixture::new();
+        std::fs::write(f.state.data_dir.join("library-origins.json"), b"{broken").unwrap();
+        f.state.persist_tasks().unwrap();
+        let reopened = Arc::new(AppState::new(
+            f.state.current_settings(),
+            f.state.data_dir.clone(),
+        ));
+        crate::queue::recover(&reopened).unwrap();
+        assert!(reopened.origins.snapshot().is_err());
+        assert_eq!(
+            std::fs::read(reopened.data_dir.join("library-origins.json")).unwrap(),
+            b"{broken"
+        );
+    }
+
+    #[test]
+    fn manually_bound_custom_filename_replaces_the_registered_path() {
+        let f = Fixture::new();
+        let root = f.root.join("models");
+        let local = root.join("custom.gguf");
+        std::fs::write(&local, b"old!").unwrap();
+        let binding_manifest = f.repo(&[("weights/original.gguf", b"old!")]);
+        crate::library_origins::associate(
+            &f.state,
+            std::slice::from_ref(&root),
+            &local,
+            Source::Modelscope,
+            "org/model".into(),
+            "master".into(),
+            &binding_manifest.files[0],
+        )
+        .unwrap();
+        let o = crate::library_origins::selected_origins(
+            &f.state,
+            std::slice::from_ref(&root),
+            &[local.to_string_lossy().into_owned()],
+            Source::Modelscope,
+            "org/model",
+            "master",
+        )
+        .unwrap()
+        .remove(0);
+        assert_eq!(o.baseline_sha, Some(hash(b"old!")));
+        let entries = [("weights/original.gguf", b"new!".as_slice())];
+        let mut job = prepare_for_targets(
+            &f.state,
+            f.repo(&entries),
+            "master".into(),
+            "https://example.com".into(),
+            root.to_str().unwrap(),
+            &[o.remote_path.clone()],
+            &[o],
+        )
+        .unwrap();
+        assert_eq!(job.files[0].target, local);
+        f.stage(&mut job, &entries);
+        publish(&f.state, &job).unwrap();
+        assert_eq!(std::fs::read(local).unwrap(), b"new!");
+        let snapshot = f.state.origins.snapshot().unwrap();
+        assert_eq!(
+            snapshot.values().next().unwrap().baseline_sha,
+            Some(hash(b"new!"))
+        );
+    }
+
+    #[test]
+    fn disjoint_plans_can_queue_but_the_same_target_is_reserved() {
+        let f = Fixture::new();
+        f.put("a.gguf", b"old!");
+        f.put("b.gguf", b"old!");
+        let entries = [
+            ("a.gguf", b"new!".as_slice()),
+            ("b.gguf", b"new!".as_slice()),
+        ];
+        let a = f.plan(&entries, &["a.gguf".into()]);
+        let b = f.plan(&entries, &["b.gguf".into()]);
+        assert!(prepare(
+            &f.state,
+            f.repo(&entries),
+            "master".into(),
+            "https://example.com".into(),
+            f.root.join("models").to_str().unwrap(),
+            &["a.gguf".into()]
+        )
+        .is_err());
+        action(&f.state, &a.id, "start").unwrap();
+        action(&f.state, &b.id, "start").unwrap();
+        action(&f.state, &b.id, "pause").unwrap();
+        assert_eq!(
+            f.state.model_updates.get(&a.id).unwrap().phase,
+            Phase::Queued
+        );
+        assert_eq!(
+            f.state.model_updates.get(&b.id).unwrap().phase,
+            Phase::Paused
+        );
     }
 
     #[test]

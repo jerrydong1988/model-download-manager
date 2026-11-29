@@ -54,4 +54,21 @@ try {
   assert.equal(calls.filter(c=>c.command==='model_update_action' && c.args.action==='pause').length,1)
   assert.equal(calls.filter(c=>c.command==='pause_download' && c.args.taskId.startsWith('model-update:')).length,0)
   console.log('Passed: update files, speed, ETA and batch controls are integrated into every queue view')
+  await client.navigate('http://127.0.0.1:4173/?mock=1&checkLibrary=1#/library')
+  const libraryPage = 'document.querySelector(\'[data-page="library"]\')'
+  await client.waitFor(`[...${libraryPage}?.querySelectorAll('button:enabled') ?? []].some(b => b.innerText.trim() === '检查权重更新')`)
+  const beforeCheck = await client.evaluate("window.__MDM_MOCK_CALLS__.filter(c=>c.command==='get_repo_detail').length")
+  await click('检查权重更新',libraryPage)
+  const panel = `${libraryPage}.querySelector('[aria-label="权重更新检查结果"]')`
+  await client.waitFor(`${panel}?.querySelectorAll('input[type=checkbox]:enabled').length > 0`)
+  const afterCheck = await client.evaluate("window.__MDM_MOCK_CALLS__.filter(c=>c.command==='get_repo_detail').length")
+  assert.equal(afterCheck - beforeCheck, 1)
+  assert.equal(await client.evaluate("window.__MDM_MOCK_CALLS__.filter(c=>c.command==='library_update_inventory').length"), 1)
+  await click('选择全部可处理项',panel)
+  await client.evaluate(`[...${panel}.querySelectorAll('button')].find(b=>b.innerText.startsWith('更新所选')).click()`)
+  await client.waitFor('document.querySelector("[role=dialog]")?.innerText.includes("确认更新所选权重")')
+  await click('下载并替换','document.querySelector("[role=dialog]")')
+  await client.waitFor("location.hash === '#/downloads'")
+  assert.ok((await client.evaluate('window.__MDM_MOCK_CALLS__')).some(c=>c.command==='prepare_model_update' && c.args.libraryPaths.length>0))
+  console.log('Passed: library check fetches original repository once and queues confirmed weights')
 } finally { await client.close() }

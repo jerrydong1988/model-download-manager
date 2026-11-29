@@ -107,6 +107,7 @@ fn walk(
             continue;
         }
         if file_type.is_dir() {
+            if entry.file_name() == ".mdm-updates" { continue; }
             if depth < MAX_DEPTH {
                 walk(root, &entry.path(), depth + 1, out, seen, tasks, partials_only);
             }

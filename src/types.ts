@@ -99,6 +99,7 @@ export interface RepoFile {
 }
 
 export interface LocalRepoMatch {
+  revision?: string
   path: string
   status: 'verified' | 'needsHash' | 'present' | 'different' | 'occupied' | 'missing' | 'unreadable'
   source: Source | null

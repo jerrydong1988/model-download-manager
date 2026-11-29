@@ -34,6 +34,17 @@ jobs:
           workspaces: src-tauri
           cache-on-failure: true
       - run: npm ci
+      - name: Register disposable test storage
+        shell: pwsh
+        run: |
+          $testRoot = Join-Path $env:RUNNER_TEMP "mdm-model-updates-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          New-Item -ItemType Directory -Path "$testRoot/artifacts/files" -Force | Out-Null
+          $before = (Get-PSDrive -Name ([IO.Path]::GetPathRoot($testRoot).Substring(0,1))).Free
+          @{root=$testRoot; allowed="$testRoot/artifacts"; budgetBytes=536870912; beforeFreeBytes=$before} | ConvertTo-Json | Set-Content "$testRoot/storage.json"
+          "MDM_TEST_ROOT=$testRoot" | Out-File $env:GITHUB_ENV -Append
+          "TEMP=$testRoot/artifacts/files" | Out-File $env:GITHUB_ENV -Append
+          "TMP=$testRoot/artifacts/files" | Out-File $env:GITHUB_ENV -Append
+          "TMPDIR=$testRoot/artifacts/files" | Out-File $env:GITHUB_ENV -Append
       - name: Validate release version
         run: node scripts/check-release.mjs
       - name: Validate public files
@@ -54,16 +65,22 @@ jobs:
           if (!(Test-Path -LiteralPath $chrome)) { $chrome = Join-Path ${env:ProgramFiles(x86)} 'Microsoft/Edge/Application/msedge.exe' }
           $preview = Start-Process node -ArgumentList 'node_modules/vite/bin/vite.js preview --host 127.0.0.1 --port 4173 --strictPort' -WindowStyle Hidden -PassThru
           try {
-            $browser = Start-Process $chrome -ArgumentList "--headless=new --no-first-run --disable-gpu --remote-debugging-port=19325 --user-data-dir=`"$env:RUNNER_TEMP/update-browser`" about:blank" -WindowStyle Hidden -PassThru
+            $browser = Start-Process $chrome -ArgumentList "--headless=new --no-first-run --disable-gpu --remote-debugging-port=19325 --user-data-dir=`"$env:MDM_TEST_ROOT/artifacts/browser`" about:blank" -WindowStyle Hidden -PassThru
             node tests/e2e/main-update.mjs
             if ($LASTEXITCODE) { throw 'Home screen update test failed' }
+            node tests/e2e/model-updates.mjs
+            if ($LASTEXITCODE) { throw 'Model update workflow test failed' }
           } finally {
             if ($browser) { Stop-Process -Id $browser.Id -Force -ErrorAction SilentlyContinue }
             Stop-Process -Id $preview.Id -Force -ErrorAction SilentlyContinue
           }
       - name: Backend regression tests
         working-directory: src-tauri
-        run: cargo test --locked --all-targets --no-fail-fast
+        shell: pwsh
+        run: |
+          $used = (Get-ChildItem -LiteralPath "$env:MDM_TEST_ROOT/artifacts" -File -Recurse | Measure-Object Length -Sum).Sum
+          if ($used -gt 450MB -or (Get-PSDrive -Name ([IO.Path]::GetPathRoot($env:MDM_TEST_ROOT).Substring(0,1))).Free -lt 1GB) { throw 'Test storage budget exhausted' }
+          cargo test --locked --all-targets --no-fail-fast
       # v0.5.0：updater 签名。同仓库运行有 secrets 时生成签名产物；
       # fork PR 无私钥时用 --config 关闭 createUpdaterArtifacts，保证 CI 可构建。
       - name: Resolve updater signing switch
@@ -105,6 +122,25 @@ jobs:
           name: windows-release
           path: release-assets/*
           if-no-files-found: error
+
+      - name: Clean disposable test files
+        if: always()
+        shell: pwsh
+        run: |
+          if (!$env:MDM_TEST_ROOT) { exit 0 }
+          $manifest = Get-Content "$env:MDM_TEST_ROOT/storage.json" -Raw | ConvertFrom-Json
+          $target = [IO.Path]::GetFullPath($manifest.allowed)
+          if ($target -ne [IO.Path]::GetFullPath("$env:MDM_TEST_ROOT/artifacts")) { throw 'Unexpected cleanup path' }
+          $items = @(Get-ChildItem -LiteralPath $target -Recurse -Force)
+          $bytes = ($items | Where-Object { !$_.PSIsContainer } | Measure-Object Length -Sum).Sum
+          if ($items | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }) { throw "Retained test files with links: $target ($bytes bytes)" }
+          for ($attempt=0; $attempt -lt 3 -and (Test-Path -LiteralPath $target); $attempt++) {
+            try { Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction Stop } catch { Start-Sleep -Seconds 1 }
+          }
+          $after = (Get-PSDrive -Name ([IO.Path]::GetPathRoot($target).Substring(0,1))).Free
+          @{removedBytes=$bytes; beforeFreeBytes=$manifest.beforeFreeBytes; afterFreeBytes=$after; netFreeBytes=$after-$manifest.beforeFreeBytes; remaining=(Test-Path -LiteralPath $target)} | ConvertTo-Json
+          if (Test-Path -LiteralPath $target) { throw "Test cleanup incomplete: $target" }
+          if ($bytes -gt $manifest.budgetBytes) { throw 'Test storage budget exceeded' }
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')

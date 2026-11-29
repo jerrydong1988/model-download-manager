@@ -222,6 +222,7 @@ pub fn recover(state: &Arc<AppState>) -> Result<(), String> {
 /// 启动调度泵（`setup` 中调用）。
 #[cfg(not(test))]
 pub fn spawn_pump(app: tauri::AppHandle, state: Arc<AppState>) {
+    tauri::async_runtime::spawn(crate::model_updates::run_pending(state.clone()));
     tauri::async_runtime::spawn(async move {
         pump_loop(app, state).await;
     });
@@ -646,6 +647,9 @@ fn build_task_from_request(
         request.source.default_revision(),
     )?;
     let save_path = paths.final_path.to_string_lossy().into_owned();
+    if state.model_updates.reserves(&paths.final_path) {
+        return Err("目标正在进行模型更新，请先完成或取消该更新".into());
+    }
 
     // 去重：同 source+repo+remotePath+revision+最终路径已在任务表中（任意状态）→ 复用。
     if state
@@ -1005,6 +1009,9 @@ pub fn remove_tasks(
     sink: &dyn EventSink,
     task_ids: &[String],
 ) -> Result<(), String> {
+    if state.tasks_snapshot().iter().any(|task| task_ids.contains(&task.task_id) && state.model_updates.reserves(Path::new(&task.save_path))) {
+        return Err("模型更新期间请保留原任务记录".into());
+    }
     let removed = state.remove_tasks(task_ids)?;
     if removed.is_empty() {
         return Ok(());

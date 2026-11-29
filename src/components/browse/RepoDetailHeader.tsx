@@ -102,6 +102,7 @@ export function RepoDetailHeader({ detail, source, revisionSelector }: RepoDetai
 }
 
 export interface FileRowProps {
+  onUpdate?: (path: string) => void
   file: RepoFile
   selected: boolean
   state: FileStateInfo | null
@@ -150,7 +151,7 @@ export function FileTableHeader({
   )
 }
 
-export function FileTableRow({ file, selected, state, onToggle }: FileRowProps) {
+export function FileTableRow({ file, selected, state, onToggle, onUpdate }: FileRowProps) {
   const disabled = Boolean(state?.disabled)
   const checked = disabled ? false : selected
   const directory = file.path.includes('/')
@@ -195,7 +196,11 @@ export function FileTableRow({ file, selected, state, onToggle }: FileRowProps) 
       </span>
       <span className="flex justify-end">
         {state ? (
-          <Badge tone={state.tone} title={state.title}>{state.label}</Badge>
+          state.updateAction && onUpdate ? <button type="button" title={`${state.label} · ${state.title ?? ''}`}
+            aria-label={`${state.updateAction} ${file.path}`} onClick={() => onUpdate(file.path)}
+            className="min-h-8 rounded-control px-2 text-meta font-medium text-primary hover:bg-primary-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+            {state.updateAction}
+          </button> : <Badge tone={state.tone} title={state.title}>{state.label}</Badge>
         ) : (
           <span className="text-secondary text-fg-disabled">—</span>
         )}

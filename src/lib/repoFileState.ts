@@ -3,6 +3,7 @@ import { SOURCE_LABEL, SOURCE_SHORT } from './labels.ts'
 import { remoteIsNewer } from './libraryCatalog.ts'
 
 export interface FileStateInfo {
+  updateAction?: string
   label: string
   title?: string
   tone: 'emerald' | 'blue' | 'amber' | 'red' | 'slate'
@@ -22,15 +23,15 @@ export function repoFileState(
       case 'needsHash':
         return { label: '本地待校验', tone: 'blue', disabled: true, title: `${origin}正在后台核对本地文件。` }
       case 'present':
-        return { label: task?.status === 'completed' ? '已下载' : '本地已有', tone: 'slate', disabled: true,
+        return { updateAction: '重新下载', label: task?.status === 'completed' ? '已下载' : '本地已有', tone: 'slate', disabled: true,
           title: `${origin}当前仓库未提供 SHA-256，内容尚未确认。可更改目录另存。` }
       case 'different':
-        return { label: remoteIsNewer(file, task) ? '可更新' : '内容不同', tone: 'amber', disabled: true,
-          title: `${origin}本地文件大小或 SHA-256 与当前仓库不同。可更改目录另存。` }
+        return { updateAction: other ? '替换来源' : '更新', label: other ? '来源差异' : remoteIsNewer(file, task) ? '可更新' : '内容不同', tone: 'amber', disabled: true,
+          title: `${origin}点击操作可核对更新文件并下载替换。` }
       case 'occupied':
         return { label: '路径已占用', tone: 'amber', disabled: true, title: `${origin}目标路径或临时文件属于另一项任务。请查看下载队列或更改目录。` }
       case 'missing':
-        return { label: '文件缺失', tone: 'amber', disabled: true, title: `${origin}下载记录仍在，目标文件已移走。请清理对应记录或更改目录。` }
+        return { updateAction: '补下载', label: '文件缺失', tone: 'amber', disabled: true, title: `${origin}下载记录仍在，可补下载到原路径。` }
       case 'unreadable':
         return { label: '无法核对', tone: 'amber', disabled: true, title: '请检查保存路径和文件读取权限，然后刷新文件列表。' }
     }
@@ -38,7 +39,7 @@ export function repoFileState(
   if (!task) return null
   if (task.status === 'completed') {
     if (task.verifyStatus === 'pending') return { label: '正在校验', tone: 'blue', disabled: true }
-    if (remoteIsNewer(file, task)) return { label: '可更新', tone: 'amber', disabled: true }
+    if (remoteIsNewer(file, task)) return { updateAction: '更新', label: '可更新', tone: 'amber', disabled: true }
     return { label: '已下载', tone: 'emerald', disabled: true }
   }
   if (task.status === 'error') return { label: '下载失败', tone: 'red', disabled: false }

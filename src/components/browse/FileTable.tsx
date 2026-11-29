@@ -12,6 +12,7 @@ const ROW_HEIGHT = 48
 const OVERSCAN = 10
 
 export interface FileTableProps {
+  onUpdate?: (path: string) => void
   files: RepoFile[]
   selected: Set<string>
   resolveState: (file: RepoFile) => FileStateInfo | null
@@ -26,6 +27,7 @@ export interface FileTableProps {
  * 表头固定、滚轮/键盘滚动均可用。
  */
 export function FileTable({
+  onUpdate,
   files,
   selected,
   resolveState,
@@ -102,6 +104,7 @@ export function FileTable({
                 }}
               >
                 <FileTableRow
+                  onUpdate={onUpdate}
                   file={file}
                   selected={selected.has(file.path)}
                   state={resolveState(file)}

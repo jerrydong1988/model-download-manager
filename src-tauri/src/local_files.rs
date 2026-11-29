@@ -24,6 +24,7 @@ pub enum LocalStatus {
 
 #[derive(Serialize)]
 pub struct LocalMatch {
+    pub revision: Option<String>,
     pub path: String,
     pub status: LocalStatus,
     pub source: Option<Source>,
@@ -160,6 +161,7 @@ pub fn inspect(
     let mut matches = Vec::new();
     for file in files {
         let found = |status, owner| LocalMatch {
+            revision: None,
             path: file.path.clone(),
             status,
             source: owner,
@@ -175,6 +177,10 @@ pub fn inspect(
             continue;
         };
         let path = &paths.final_path;
+        if state.model_updates.reserves(path) {
+            matches.push(found(LocalStatus::Occupied, None));
+            continue;
+        }
         let keys = util::task_path_keys(path);
         let mut claims = keys.iter().filter_map(|key| owners.get(key)).flatten();
         let owner = claims.next().map(|index| &tasks[*index]);
@@ -207,7 +213,9 @@ pub fn inspect(
             verify,
         );
         if status != LocalStatus::Missing || owner.is_some() {
-            matches.push(found(status, origin));
+            let mut item = found(status, origin);
+            item.revision = owner.map(|task| task.revision.clone());
+            matches.push(item);
         }
     }
     matches

@@ -1,3 +1,4 @@
+import type { ModelUpdate } from '../lib/modelUpdates'
 /**
  * 浏览器 mock 桥：仅用于 ?mock=1 / VITE_MOCK=1 视觉与交互验证。
  * 模拟 IPC 延迟、24 个命令、8 个事件与非确定性进度推送；不参与 Tauri 生产构建路径。
@@ -167,6 +168,7 @@ export function createMockBridge(): MockBridge {
   // ?mock=1&update=1 v0.5.0 在线升级验收：模拟发现新版本（订阅后 ~4.5s 自动推送，
   // 同后端启动自动检查节奏；也可手动触发 mock:update-available）。
   const updateFixture = params.get('update') === '1'
+  let modelJobs: ModelUpdate[] = []
 
   const mockUpdateInfo = (): UpdateInfo => ({
     version: MOCK_UPDATE_VERSION,
@@ -413,8 +415,26 @@ export function createMockBridge(): MockBridge {
         return result(clone(getMockRepoDetail(source, repoId, revision)))
       }
 
+      case 'list_model_updates': return result(clone(modelJobs))
+      case 'prepare_model_update': {
+        const { source, repoId, revision, paths, saveDir } = args as { source: Source; repoId: string; revision: string; paths: string[]; saveDir: string }
+        const detail = getMockRepoDetail(source, repoId, revision)
+        const files = detail.files.filter(f => paths.includes(f.path)).map(f => ({ ...f, target: `${saveDir}/${repoId}/${f.path}`, oldSource: (params.get('modelCross') === '1' ? 'modelscope' : 'huggingface') as Source, oldSha256: 'old', sha256: 'new', remove: false, reuse: false }))
+        const job: ModelUpdate = { id: 'model-update-fixture', source, repoId, revision: revision || 'main', files, phase: 'planned', total: files.reduce((sum, f) => sum + f.size, 0), downloaded: 0, currentFile: '' }
+        modelJobs = [job]
+        return result(clone(job))
+      }
+      case 'model_update_action': {
+        const job = modelJobs[0]
+        if (!job) throw new Error('更新任务不存在')
+        if (args?.action === 'cancel') job.phase = 'cancelled'
+        else if (args?.action === 'pause') job.phase = 'paused'
+        else { job.phase = 'downloading'; window.setTimeout(() => { if (job.phase === 'downloading') { job.downloaded = job.total; job.phase = 'completed' } }, 4000) }
+        return result(undefined)
+      }
       case 'inspect_repo_files': {
         const { source, repoId, revision, saveDir, files } = args as unknown as GetRepoDetailArgs & { saveDir: string; files: RepoFile[] }
+        if (params.get('modelUpdates') === '1') return result(files.filter(f => f.kind === 'weight').map(f => ({ path: f.path, status: 'different', source: params.get('modelCross') === '1' ? 'modelscope' : 'huggingface', revision: params.get('modelCross') === '1' ? 'master' : 'main' })))
         const matches: LocalRepoMatch[] = []
         for (const file of files) {
           const target = downloadPathKey(downloadFinalPath(saveDir, source, repoId, revision || defaultRevisionFor(source), file.path))

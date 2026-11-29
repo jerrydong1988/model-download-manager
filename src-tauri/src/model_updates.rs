@@ -812,6 +812,14 @@ async fn execute(
         Some(&job.download_revision),
     )
     .await?;
+    validate_manifest(&job, &fresh)?;
+    let state2 = state.clone();
+    tokio::task::spawn_blocking(move || publish(&state2, &job))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn validate_manifest(job: &ModelUpdate, fresh: &RepoDetail) -> Result<(), String> {
     for file in job.files.iter().filter(|f| !f.remove) {
         let current = fresh
             .files
@@ -828,10 +836,29 @@ async fn execute(
             return Err("远端清单在下载期间发生变化，请取消并重新检查更新".into());
         }
     }
-    let state2 = state.clone();
-    tokio::task::spawn_blocking(move || publish(&state2, &job))
-        .await
-        .map_err(|e| e.to_string())?
+    let groups: HashSet<_> = job
+        .files
+        .iter()
+        .filter_map(|f| shard(&f.path).map(|s| s.0))
+        .collect();
+    for group in groups {
+        let planned: HashSet<_> = job
+            .files
+            .iter()
+            .filter(|f| !f.remove && shard(&f.path).is_some_and(|s| s.0 == group))
+            .map(|f| f.path.as_str())
+            .collect();
+        let current: HashSet<_> = fresh
+            .files
+            .iter()
+            .filter(|f| shard(&f.path).is_some_and(|s| s.0 == group))
+            .map(|f| f.path.as_str())
+            .collect();
+        if planned != current {
+            return Err("远端分片清单在下载期间发生变化，请取消并重新检查更新".into());
+        }
+    }
+    Ok(())
 }
 
 pub async fn run_pending(state: Arc<AppState>) {
@@ -1095,6 +1122,24 @@ mod tests {
         drop(lock);
         publish(&f.state, &job).unwrap();
         assert_eq!(std::fs::read(f.target(names[1])).unwrap(), b"next");
+    }
+
+    #[test]
+    fn changed_shard_layout_invalidates_the_captured_manifest() {
+        let f = Fixture::new();
+        let entries = [
+            ("m-00001-of-00002.gguf", b"new!".as_slice()),
+            ("m-00002-of-00002.gguf", b"next".as_slice()),
+        ];
+        let job = f.plan(&entries, &[entries[0].0.into()]);
+        let mut fresh = f.repo(&entries);
+        validate_manifest(&job, &fresh).unwrap();
+        fresh.files.push(
+            f.repo(&[("m-00001-of-00003.gguf", b"new!")])
+                .files
+                .remove(0),
+        );
+        assert!(validate_manifest(&job, &fresh).is_err());
     }
 
     #[test]

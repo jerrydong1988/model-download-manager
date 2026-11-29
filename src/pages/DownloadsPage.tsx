@@ -161,7 +161,7 @@ export default function DownloadsPage() {
   const pausableCount = tasks.filter(task => task.modelUpdate
     ? ['queued', 'downloading', 'verifying'].includes(task.modelUpdate.phase)
     : isRunningStatus(task.status) || task.status === 'queued').length
-  const terminalCount = tasks.filter(task => !task.modelUpdate && isTerminalStatus(task.status)).length
+  const terminalCount = tasks.filter(task => !task.modelUpdate && task.verifyStatus !== 'pending' && isTerminalStatus(task.status)).length
     + updates.filter(job => job.phase === 'cancelled').length
   const resumableCount = tasks.filter(task => task.modelUpdate
     ? ['paused', 'blocked', 'failed'].includes(task.modelUpdate.phase)
@@ -339,7 +339,7 @@ export default function DownloadsPage() {
   const handleClearFinished = async () => {
     setBulkBusy('clear')
     try {
-      const removable = tasks.filter(task => !task.modelUpdate && isTerminalStatus(task.status)).map(task => task.taskId)
+      const removable = tasks.filter(task => !task.modelUpdate && task.verifyStatus !== 'pending' && isTerminalStatus(task.status)).map(task => task.taskId)
       if (removable.length) await removeTasks(removable)
       for (const job of updates.filter(j => ['completed', 'cancelled'].includes(j.phase))) await runModelUpdateAction(job.id, 'dismiss')
       useAppStore

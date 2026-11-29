@@ -290,6 +290,15 @@ pub fn prepare_for_targets(
     }
     let root = dunce::canonicalize(save_dir).map_err(|e| format!("保存目录无效：{e}"))?;
     let mut paths: HashSet<String> = selected.iter().cloned().collect();
+    if mapped
+        .iter()
+        .map(|o| &o.remote_path)
+        .collect::<HashSet<_>>()
+        .len()
+        != mapped.len()
+    {
+        return Err("同一批次包含同一远端文件的多个本地副本，请分别更新".into());
+    }
     let groups: HashSet<String> = selected
         .iter()
         .filter_map(|p| shard(p).map(|s| s.0))
@@ -683,6 +692,7 @@ fn replace_records(
         .map(|t| t.task_id.clone())
         .collect();
     state.remove_tasks(&ids)?;
+    state.origins.record_tasks(&records)?;
     state.insert_tasks(records);
     state.persist_tasks()
 }
@@ -1284,23 +1294,50 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_origin_index_does_not_block_loading_download_history() {
+        let f = Fixture::new();
+        std::fs::write(f.state.data_dir.join("library-origins.json"), b"{broken").unwrap();
+        f.state.persist_tasks().unwrap();
+        let reopened = Arc::new(AppState::new(
+            f.state.current_settings(),
+            f.state.data_dir.clone(),
+        ));
+        crate::queue::recover(&reopened).unwrap();
+        assert!(reopened.origins.snapshot().is_err());
+        assert_eq!(
+            std::fs::read(reopened.data_dir.join("library-origins.json")).unwrap(),
+            b"{broken"
+        );
+    }
+
+    #[test]
     fn manually_bound_custom_filename_replaces_the_registered_path() {
         let f = Fixture::new();
         let root = f.root.join("models");
         let local = root.join("custom.gguf");
         std::fs::write(&local, b"old!").unwrap();
-        let o = crate::library_origins::Origin {
-            path: local.to_string_lossy().to_string(),
-            source: Source::Modelscope,
-            repo_id: "org/model".into(),
-            revision: "master".into(),
-            remote_path: "weights/original.gguf".into(),
-            baseline_sha: None,
-            baseline_size: None,
-            local_sha: Some(hash(b"old!")),
-            recorded_at: 1,
-        };
-        f.state.origins.replace(&[], vec![o.clone()]).unwrap();
+        let binding_manifest = f.repo(&[("weights/original.gguf", b"old!")]);
+        crate::library_origins::associate(
+            &f.state,
+            std::slice::from_ref(&root),
+            &local,
+            Source::Modelscope,
+            "org/model".into(),
+            "master".into(),
+            &binding_manifest.files[0],
+        )
+        .unwrap();
+        let o = crate::library_origins::selected_origins(
+            &f.state,
+            std::slice::from_ref(&root),
+            &[local.to_string_lossy().into_owned()],
+            Source::Modelscope,
+            "org/model",
+            "master",
+        )
+        .unwrap()
+        .remove(0);
+        assert_eq!(o.baseline_sha, Some(hash(b"old!")));
         let entries = [("weights/original.gguf", b"new!".as_slice())];
         let mut job = prepare_for_targets(
             &f.state,

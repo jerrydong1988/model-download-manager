@@ -275,6 +275,7 @@ export function TaskRow({
           '删除任务记录',
           <Trash2 className="h-4 w-4" aria-hidden="true" />,
           () => onRemove(task),
+          { disabled: task.verifyStatus === 'pending' },
         )}
       </>
     )

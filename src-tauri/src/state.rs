@@ -357,7 +357,7 @@ impl AppState {
             let mut guard = self.tasks_guard();
             if let Some(task) = guard
                 .iter()
-                .find(|task| task_ids.contains(&task.task_id) && !task.is_terminal())
+                .find(|task| task_ids.contains(&task.task_id) && (!task.is_terminal() || task.verify_status == crate::models::VerifyStatus::Pending))
             {
                 return Err(format!("任务「{}」尚未结束，无法删除记录", task.file_name));
             }
@@ -494,7 +494,12 @@ impl AppState {
         let _write = self.persist_lock.lock().unwrap_or_else(|err| err.into_inner());
         self.dirty.store(false, Ordering::SeqCst);
         let tasks = self.tasks_snapshot();
-        let result = self.origins.record_tasks(&tasks).and_then(|_| util::atomic_write_json(&self.tasks_path(), &PersistedTasks::new(tasks)));
+        // A damaged source index must not prevent the download queue from saving
+        // or the app from starting. History removal requires a successful sync.
+        if let Err(error) = self.origins.record_tasks(&tasks) {
+            eprintln!("保存权重来源记录失败：{error}");
+        }
+        let result = util::atomic_write_json(&self.tasks_path(), &PersistedTasks::new(tasks));
         if result.is_err() {
             self.dirty.store(true, Ordering::SeqCst);
         }

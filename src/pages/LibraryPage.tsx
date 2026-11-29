@@ -84,6 +84,7 @@ const MAX_LIBRARY_ROOTS = 8
 
 export default function LibraryPage() {
   const [updateCheck, setUpdateCheck] = useState(0)
+  const [checkBusy,setCheckBusy]=useState(false)
   const settings = useAppStore((state) => state.settings)
   const tasks = useAppStore((state) => state.tasks)
   const setSettings = useAppStore((state) => state.setSettings)
@@ -509,9 +510,10 @@ export default function LibraryPage() {
           }}
           onOpen={openRootDir}
           onRescan={() => void loadLibrary()}
+          checkBusy={checkBusy}
           onCheckUpdates={() => setUpdateCheck(n => n+1)}
         />
-        <LibraryUpdateCheck request={updateCheck} scope={rootsKey} />
+        <LibraryUpdateCheck request={updateCheck} scope={rootsKey} onActivity={setCheckBusy} />
 
         {partials.length > 0 ? (
           <section className="flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-card border border-line bg-surface px-3 py-2">

@@ -205,12 +205,62 @@ pub fn selected_origins(
     paths
         .iter()
         .map(|p| {
-            library::resolve_scan_path(Path::new(p), roots)?;
+            let target = library::resolve_scan_path(Path::new(p), roots)?;
             let origin = entries.get(&key(p)).ok_or("文件缺少来源记录，请重新检查")?;
             if origin.source != source || origin.repo_id != repo || origin.revision != revision {
                 return Err("文件来源已改变，请重新检查".into());
             }
-            Ok(origin.clone())
+            let mut origin = origin.clone();
+            origin.path = target.to_string_lossy().into_owned();
+            Ok(origin)
         })
         .collect()
+}
+
+pub fn associate(
+    state: &AppState,
+    roots: &[PathBuf],
+    path: &Path,
+    source: Source,
+    repo_id: String,
+    revision: String,
+    remote: &crate::models::RepoFile,
+) -> Result<(), String> {
+    let path = library::resolve_scan_path(path, roots)?;
+    if !path.is_file()
+        || !is_weight(util::classify_file(&path.to_string_lossy()))
+        || !is_weight(remote.kind)
+    {
+        return Err("请选择本地和远端的模型权重文件".into());
+    }
+    // Compute the content hash outside the queue lock. The digest cache checks
+    // the file identity both before and after reading the open file.
+    let local_sha = state.digests.digest(&path)?;
+    let _guard = state.enqueue_lock.lock().unwrap();
+    if state.model_updates.reserves(&path)
+        || state.tasks_snapshot().iter().any(|t| {
+            (!t.is_terminal() || t.verify_status == VerifyStatus::Pending)
+                && util::task_paths_conflict(&path, Path::new(&t.save_path))
+        })
+    {
+        return Err("文件正被任务使用".into());
+    }
+    let size = path.metadata().map_err(|e| e.to_string())?.len();
+    let sha = remote
+        .sha256
+        .as_deref()
+        .and_then(integrity::normalize_sha256);
+    let matches = sha.as_ref() == Some(&local_sha);
+    let origin = Origin {
+        path: path.to_string_lossy().into_owned(),
+        source,
+        repo_id,
+        revision,
+        remote_path: remote.path.clone(),
+        baseline_sha: sha.filter(|_| matches),
+        baseline_size: matches.then_some(size),
+        local_sha: Some(local_sha),
+        recorded_at: util::now_millis(),
+    };
+    state.origins.replace(&[], vec![origin])
 }

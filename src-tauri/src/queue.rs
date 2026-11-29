@@ -1030,7 +1030,7 @@ pub fn clear_finished(state: &Arc<AppState>, sink: &dyn EventSink) -> Result<(),
     let terminal_ids: Vec<String> = state
         .tasks_snapshot()
         .into_iter()
-        .filter(|task| task.status.is_terminal())
+        .filter(|task| task.status.is_terminal() && task.verify_status != VerifyStatus::Pending)
         .map(|task| task.task_id)
         .collect();
     remove_tasks(state, sink, &terminal_ids)

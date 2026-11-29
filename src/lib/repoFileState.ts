@@ -25,9 +25,13 @@ export function repoFileState(
       case 'present':
         return { updateAction: '重新下载', label: task?.status === 'completed' ? '已下载' : '本地已有', tone: 'slate', disabled: true,
           title: `${origin}当前仓库未提供 SHA-256，内容尚未确认。可更改目录另存。` }
-      case 'different':
-        return { updateAction: other ? '替换来源' : '更新', label: other ? '来源差异' : remoteIsNewer(file, task) ? '可更新' : '内容不同', tone: 'amber', disabled: true,
-          title: `${origin}点击操作可核对更新文件并下载替换。` }
+      case 'different': {
+        const remoteChanged = remoteIsNewer(file, task)
+        const localChanged = Boolean(task?.sha256 && file.sha256 && task.sha256 === file.sha256)
+        return { updateAction: other ? '替换来源' : remoteChanged ? '更新' : localChanged ? '修复' : '替换',
+          label: other ? '来源差异' : remoteChanged ? '可更新' : localChanged ? '本地文件已变化' : '内容不同',
+          tone: 'amber', disabled: true, title: `${origin}点击操作可核对更新文件并下载替换。` }
+      }
       case 'occupied':
         return { label: '路径已占用', tone: 'amber', disabled: true, title: `${origin}目标路径或临时文件属于另一项任务。请查看下载队列或更改目录。` }
       case 'missing':

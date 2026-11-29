@@ -408,3 +408,13 @@ interface RevisionList {
 - 所有远端提供的字符串进入路径前必须净化；`remotePath` 仅允许相对路径与常规字符。
 - 事件 payload 不包含绝对敏感路径以外的信息（savePath 允许）。
 - 不实现任意 URL 下载（只允许两个来源 + 固定 URL 模板）。
+
+
+### 模型权重更新（v0.6.0）
+
+- `prepare_model_update({source, repoId, revision, saveDir, paths})` 从后端重新获取清单，HF 固定具体提交，比较真实本地摘要并扩展整组分片，返回待确认的 ModelUpdate。模型文件占用与旧分片清理范围在计划中确定。
+- `list_model_updates()` 返回持久化的计划和执行状态。
+- `model_update_action({id, action})` 支持 start/resume/pause/cancel。未确认的计划重启后失效。自动继续开启时，中断的传输重新排队，主动暂停与待处理的替换保留给用户继续。
+- 新文件及断点在保存根的 `.mdm-updates/<id>` 内，库扫描跳过此目录。传输复用单流/分段引擎与全局限速，更新批次等待已有普通传输结束后独占传输阶段。
+- 新版校验和清单复核通过后保存替换日志，旧文件短暂移入同卷回滚位置。整批文件和当前任务记录提交后删除旧权重。文件被占用时尝试恢复旧组，继续操作复用已下载的新版。
+- 原任务归档为应用数据目录下的 `model-update-<id>-history.json`，当前路径由新任务接管。缺少远端 SHA-256 的文件会在确认界面注明校验范围。

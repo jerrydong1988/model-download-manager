@@ -9,7 +9,7 @@ try {
     const repo = 'document.querySelector(\'button[aria-label="打开仓库 Qwen/Qwen2.5-7B-Instruct"]\')'
     await client.waitFor(`!!${repo}`)
     await client.evaluate(`${repo}.click()`)
-    const action = `document.querySelector('button[aria-label^="${cross ? '替换来源' : '更新'} "]')`
+    const action = cross ? 'document.querySelector(\'button[aria-label^="替换来源 "]\')' : 'document.querySelector(\'button[aria-label^="更新 "], button[aria-label^="替换 "]\')'
     await client.waitFor(`!!${action}`)
     await client.evaluate(`${action}.click()`)
     await client.waitFor('!!document.querySelector("[role=dialog]")')

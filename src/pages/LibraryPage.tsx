@@ -510,7 +510,7 @@ export default function LibraryPage() {
           }}
           onOpen={openRootDir}
           onRescan={() => void loadLibrary()}
-          checkBusy={checkBusy}
+          checkBusy={checkBusy || !settings || status !== 'ready' || loadedRootsKeyRef.current !== rootsKey}
           onCheckUpdates={() => setUpdateCheck(n => n+1)}
         />
         <LibraryUpdateCheck request={updateCheck} scope={rootsKey} onActivity={setCheckBusy} />

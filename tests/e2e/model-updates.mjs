@@ -56,11 +56,14 @@ try {
   console.log('Passed: update files, speed, ETA and batch controls are integrated into every queue view')
   await client.navigate('http://127.0.0.1:4173/?mock=1&checkLibrary=1#/library')
   const libraryPage = 'document.querySelector(\'[data-page="library"]\')'
-  await client.waitFor(`${libraryPage}?.innerText.includes('检查权重更新')`)
+  await client.waitFor(`[...${libraryPage}?.querySelectorAll('button:enabled') ?? []].some(b => b.innerText.trim() === '检查权重更新')`)
+  const beforeCheck = await client.evaluate("window.__MDM_MOCK_CALLS__.filter(c=>c.command==='get_repo_detail').length")
   await click('检查权重更新',libraryPage)
   const panel = `${libraryPage}.querySelector('[aria-label="权重更新检查结果"]')`
   await client.waitFor(`${panel}?.querySelectorAll('input[type=checkbox]:enabled').length > 0`)
-  assert.equal((await client.evaluate('window.__MDM_MOCK_CALLS__')).filter(c=>c.command==='get_repo_detail').length,1)
+  const afterCheck = await client.evaluate("window.__MDM_MOCK_CALLS__.filter(c=>c.command==='get_repo_detail').length")
+  assert.equal(afterCheck - beforeCheck, 1)
+  assert.equal(await client.evaluate("window.__MDM_MOCK_CALLS__.filter(c=>c.command==='library_update_inventory').length"), 1)
   await click('选择全部可处理项',panel)
   await client.evaluate(`[...${panel}.querySelectorAll('button')].find(b=>b.innerText.startsWith('更新所选')).click()`)
   await client.waitFor('document.querySelector("[role=dialog]")?.innerText.includes("确认更新所选权重")')

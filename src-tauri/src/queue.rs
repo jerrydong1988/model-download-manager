@@ -235,6 +235,7 @@ async fn pump_loop(app: tauri::AppHandle, state: Arc<AppState>) {
         let concurrency = state.current_settings().concurrency.clamp(1, 8) as usize;
         // 按 FIFO 填充并发槽。
         while state.running_count() < concurrency {
+            if state.model_updates.is_running() { break; }
             let Some(task) = state.next_queued_task() else {
                 break;
             };

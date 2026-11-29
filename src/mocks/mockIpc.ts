@@ -1,4 +1,5 @@
 import type { ModelUpdate } from '../lib/modelUpdates'
+import type { Source } from '../types'
 /**
  * 浏览器 mock 桥：仅用于 ?mock=1 / VITE_MOCK=1 视觉与交互验证。
  * 模拟 IPC 延迟、24 个命令、8 个事件与非确定性进度推送；不参与 Tauri 生产构建路径。

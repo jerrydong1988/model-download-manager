@@ -46,7 +46,7 @@ export function ModelUpdatePanel() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="font-semibold text-fg">{job.repoId} · {SOURCE_LABEL[job.source]} · {LABEL[job.phase]}</p>
         <div className="flex gap-2">
-          {['downloading', 'verifying'].includes(job.phase) && <Button size="sm" disabled={busy} onClick={() => void act(job.id, 'pause')}>暂停更新</Button>}
+          {['queued', 'downloading', 'verifying'].includes(job.phase) && <Button size="sm" disabled={busy} onClick={() => void act(job.id, 'pause')}>暂停更新</Button>}
           {!running && job.phase !== 'completed' && <>
             <Button size="sm" disabled={busy} onClick={() => void act(job.id, 'resume')}>继续更新</Button>
             <Button size="sm" variant="ghost" disabled={busy} onClick={() => void act(job.id, 'cancel')}>取消并清理</Button>

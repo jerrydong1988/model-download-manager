@@ -99,11 +99,15 @@ impl Drop for RunningGuard<'_> {
 }
 
 impl UpdateStore {
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
+    }
     pub fn open(data: &Path, auto_resume: bool) -> Self {
         let path = data.join("model-updates.json");
         let mut jobs: Vec<ModelUpdate> = util::read_json_opt(&path).unwrap_or_default();
         for job in &mut jobs {
             job.phase = match job.phase {
+                Phase::Planned => Phase::Cancelled,
                 Phase::Downloading | Phase::Verifying if auto_resume => Phase::Queued,
                 Phase::Downloading | Phase::Verifying => Phase::Paused,
                 Phase::Applying | Phase::Cleaning => Phase::Blocked,
@@ -565,6 +569,9 @@ fn publish(state: &AppState, job: &ModelUpdate) -> Result<(), String> {
             if file.reuse {
                 continue;
             }
+            if digest_if_exists(state, &file.target)? != file.old_sha256 {
+                return Err(format!("{} 在替换前发生变化", file.path));
+            }
             if file.old_sha256.is_some() {
                 std::fs::rename(&file.target, job.backup(i)).map_err(|e| {
                     format!("{} 被占用或无法替换，请卸载模型后重试：{e}", file.path)
@@ -654,6 +661,17 @@ async fn execute(
     mut job: ModelUpdate,
     control: Arc<TaskControl>,
 ) -> Result<(), String> {
+    // Updates share the transfer limiter. Drain existing ordinary transfers before
+    // starting this batch; the scheduler defers new ones while the worker runs.
+    while state.running_count() > 0 {
+        if control.is_paused() {
+            state
+                .model_updates
+                .change(&job.id, |j| j.phase = Phase::Paused)?;
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
     paths_valid(&job)?;
     if job.committed {
         cleanup(&job)?;
@@ -942,6 +960,10 @@ mod tests {
             }
         }
     }
+    struct Noop;
+    impl util::EventSink for Noop {
+        fn emit(&self, _event: &str, _payload: serde_json::Value) {}
+    }
     fn hash(bytes: &[u8]) -> String {
         use sha2::{Digest, Sha256};
         format!("{:x}", Sha256::digest(bytes))
@@ -951,8 +973,19 @@ mod tests {
     fn updates_same_size_and_archives_cross_source_ownership() {
         let f = Fixture::new();
         f.put("model.gguf", b"old!");
+        let request = DownloadRequest {
+            source: Source::Huggingface,
+            repo_id: "org/model".into(),
+            remote_path: "model.gguf".into(),
+            size: 4,
+            save_dir: f.root.join("models").to_string_lossy().into_owned(),
+            revision: Some("main".into()),
+            sha256: Some(hash(b"old!")),
+        };
+        crate::queue::start_downloads(&f.state, vec![request], &Noop).unwrap();
         let entries = [("model.gguf", b"new!".as_slice())];
         let mut job = f.plan(&entries, &["model.gguf".into()]);
+        assert_eq!(job.files[0].old_source, Some(Source::Huggingface));
         assert_eq!(std::fs::read(f.target("model.gguf")).unwrap(), b"old!");
         f.stage(&mut job, &entries);
         publish(&f.state, &job).unwrap();
@@ -1090,6 +1123,58 @@ mod tests {
                 let _ = thread.join();
             }
         }
+    }
+
+    #[test]
+    fn shard_count_change_retires_only_tracked_old_shards() {
+        let f = Fixture::new();
+        let old = ["m-00001-of-00002.gguf", "m-00002-of-00002.gguf"];
+        for name in old {
+            f.put(name, b"old!");
+        }
+        let requests = old
+            .iter()
+            .map(|name| DownloadRequest {
+                source: Source::Huggingface,
+                repo_id: "org/model".into(),
+                remote_path: name.to_string(),
+                size: 4,
+                save_dir: f.root.join("models").to_string_lossy().into_owned(),
+                revision: Some("main".into()),
+                sha256: Some(hash(b"old!")),
+            })
+            .collect();
+        crate::queue::start_downloads(&f.state, requests, &Noop).unwrap();
+        let entries = [
+            ("m-00001-of-00003.gguf", b"new!".as_slice()),
+            ("m-00002-of-00003.gguf", b"two!".as_slice()),
+            ("m-00003-of-00003.gguf", b"end!".as_slice()),
+        ];
+        let mut job = f.plan(&entries, &[entries[0].0.into()]);
+        assert_eq!(job.files.iter().filter(|f| f.remove).count(), 2);
+        f.stage(&mut job, &entries);
+        publish(&f.state, &job).unwrap();
+        for name in old {
+            assert!(!f.target(name).exists());
+        }
+        assert_eq!(f.state.tasks_snapshot().len(), 3);
+        let old_tasks: Vec<DownloadTask> = util::read_json_opt(
+            &f.state
+                .data_dir
+                .join(format!("model-update-{}-history.json", job.id)),
+        )
+        .unwrap();
+        assert_eq!(old_tasks.len(), 2);
+    }
+
+    #[test]
+    fn abandoned_plan_does_not_lock_paths_after_restart() {
+        let f = Fixture::new();
+        f.put("model.gguf", b"old!");
+        let job = f.plan(&[("model.gguf", b"new!")], &["model.gguf".into()]);
+        let reopened = UpdateStore::open(&f.state.data_dir, true);
+        assert_eq!(reopened.get(&job.id).unwrap().phase, Phase::Cancelled);
+        assert!(!reopened.reserves(&f.target("model.gguf")));
     }
 
     // Tiny HTTP fixture supports the real Range downloader, including its 16 MiB

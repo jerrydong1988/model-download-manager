@@ -35,6 +35,7 @@ export interface LibraryRootsPanelProps {
   onRemove: (rootDir: string) => void
   onOpen: (rootDir: string) => void
   onRescan: () => void
+  onCheckUpdates: () => void
 }
 
 /**
@@ -50,6 +51,7 @@ export function LibraryRootsPanel({
   onRemove,
   onOpen,
   onRescan,
+  onCheckUpdates,
 }: LibraryRootsPanelProps) {
   const [expanded, setExpanded] = useState(false)
   const totalFiles = roots.reduce((sum, root) => sum + root.fileCount, 0)
@@ -101,6 +103,7 @@ export function LibraryRootsPanel({
           >
             重新扫描
           </Button>
+          <Button size="sm" variant="secondary" onClick={onCheckUpdates}>检查权重更新</Button>
         </div>
       </header>
 

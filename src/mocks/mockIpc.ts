@@ -170,6 +170,7 @@ export function createMockBridge(): MockBridge {
   // 同后端启动自动检查节奏；也可手动触发 mock:update-available）。
   const updateFixture = params.get('update') === '1'
   let modelJobs: ModelUpdate[] = []
+  const libraryOrigins = new Map<string, import('../lib/libraryUpdates').Origin>()
 
   const mockUpdateInfo = (): UpdateInfo => ({
     version: MOCK_UPDATE_VERSION,
@@ -416,19 +417,34 @@ export function createMockBridge(): MockBridge {
         return result(clone(getMockRepoDetail(source, repoId, revision)))
       }
 
+      case 'library_update_inventory': {
+        if(params.get('checkLibrary') === '1' && !libraryOrigins.size) {
+          const id='Qwen/Qwen2.5-7B-Instruct'; const listed=getMockRepoDetail('huggingface',id,'main').files.filter(f=>f.kind==='weight').slice(0,2)
+          for(const f of listed){const path=settings.downloadDir+'/'+id+'/'+f.path;libraryOrigins.set(path,{path,source:'huggingface',repoId:id,revision:'main',remotePath:f.path,baselineSha:'old',baselineSize:1,localSha:'old'})}
+        }
+        const tracked=[...libraryOrigins.values()].map(origin=>({path:origin.path,rootDir:settings.downloadDir,size:1,busy:false,localSha:'old',origin}))
+        return result([...tracked,...library.filter(f=>f.kind==='weight' && !libraryOrigins.has(f.path)).map(f=>({path:f.path,size:f.size,rootDir:f.rootDir,busy:false,localSha:null,origin:null}))])
+      }
+      case 'bind_library_source': {
+        const {path,source,revision,repoId,remotePath}=args as {path:string;source:Source;revision:string;repoId:string;remotePath:string}
+        const f=getMockRepoDetail(source,repoId,revision).files.find(f=>f.path===remotePath)
+        if(!f)throw Error('找不到远端文件')
+        libraryOrigins.set(path,{path,source,revision,repoId,remotePath,baselineSha:null,baselineSize:null,localSha:'local'})
+        return result(undefined)
+      }
       case 'list_model_updates': return result(clone(modelJobs))
       case 'prepare_model_update': {
         const { source, repoId, revision, paths, saveDir } = args as { source: Source; repoId: string; revision: string; paths: string[]; saveDir: string }
         const detail = getMockRepoDetail(source, repoId, revision)
         const files = detail.files.filter(f => paths.includes(f.path)).map(f => ({ ...f, target: `${saveDir}/${repoId}/${f.path}`, oldSource: (params.get('modelCross') === '1' ? 'modelscope' : 'huggingface') as Source, oldSha256: 'old', sha256: 'new', remove: false, reuse: false }))
-        const job: ModelUpdate = { id: 'model-update-fixture', source, repoId, revision: revision || 'main', files, phase: 'planned', total: files.reduce((sum, f) => sum + f.size, 0), downloaded: 0, currentFile: '' }
-        modelJobs = [job]
+        const job: ModelUpdate = { id: 'model-update-fixture-'+(modelJobs.length+1), source, repoId, revision: revision || 'main', files, phase: 'planned', total: files.reduce((sum, f) => sum + f.size, 0), downloaded: 0, currentFile: '' }
+        modelJobs = [...modelJobs.filter(j=>!['completed','cancelled'].includes(j.phase)),job]
         return result(clone(job))
       }
       case 'model_update_action': {
-        const job = modelJobs[0]
+        const job = modelJobs.find(j=>j.id===args?.id)
         if (!job) throw new Error('更新任务不存在')
-        if (args?.action === 'dismiss') modelJobs = []
+        if (args?.action === 'dismiss') modelJobs = modelJobs.filter(j=>j.id!==job.id)
         else if (args?.action === 'cancel') { job.phase = 'cancelled'; job.speed = 0 }
         else if (args?.action === 'pause') { job.phase = 'paused'; job.speed = 0 }
         else {

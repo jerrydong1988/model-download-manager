@@ -1,3 +1,4 @@
+import { LibraryUpdateCheck } from '../components/library/LibraryUpdateCheck'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Boxes,
@@ -82,6 +83,7 @@ const KIND_OPTIONS: Array<{ value: KindFilter; label: string; title?: string }> 
 const MAX_LIBRARY_ROOTS = 8
 
 export default function LibraryPage() {
+  const [updateCheck, setUpdateCheck] = useState(0)
   const settings = useAppStore((state) => state.settings)
   const tasks = useAppStore((state) => state.tasks)
   const setSettings = useAppStore((state) => state.setSettings)
@@ -507,7 +509,9 @@ export default function LibraryPage() {
           }}
           onOpen={openRootDir}
           onRescan={() => void loadLibrary()}
+          onCheckUpdates={() => setUpdateCheck(n => n+1)}
         />
+        <LibraryUpdateCheck request={updateCheck} scope={rootsKey} />
 
         {partials.length > 0 ? (
           <section className="flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-card border border-line bg-surface px-3 py-2">

@@ -8,6 +8,7 @@ pub mod batch_notice;
 pub mod download;
 pub mod integrity;
 pub mod library;
+pub mod library_origins;
 pub mod local_files;
 pub mod model_updates;
 pub mod models;

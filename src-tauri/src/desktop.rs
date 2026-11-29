@@ -107,6 +107,8 @@ pub fn run() {
             commands::get_repo_detail,
             commands::inspect_repo_files,
             commands::prepare_model_update,
+            commands::library_update_inventory,
+            commands::bind_library_source,
             commands::list_model_updates,
             commands::model_update_action,
             commands::start_downloads,

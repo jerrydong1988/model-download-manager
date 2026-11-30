@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { RepoDetail, RepoFile, Source } from '../../src/types.ts'
-import { groupOrigins, compareGroup, checkGroups, type InventoryFile } from '../../src/lib/libraryUpdates.ts'
+import { groupOrigins, compareGroup, checkGroups, pendingDigestBatches, type InventoryFile } from '../../src/lib/libraryUpdates.ts'
 
 const repo = (files: RepoFile[]) => ({ files }) as RepoDetail
 const remote = (path: string, sha256?: string, size = 100): RepoFile => ({
@@ -73,4 +73,19 @@ test('a new shard layout is one actionable item per installed copy', () => {
     assert.equal(row.bytes, 300)
     assert.equal(row.files.length, 2)
   }
+})
+
+test('digest verification selects only uncertain shards from the original tracked revision', () => {
+  const a = weight('MTP/m-00001-of-00002.gguf'), b = weight('MTP/m-00002-of-00002.gguf')
+  b.localSha = b.origin!.localSha = b.origin!.baselineSha = null
+  const [group] = groupOrigins([a,b])
+  group.rows = compareGroup(group, repo([remote(a.origin!.remotePath, 'old'), remote(b.origin!.remotePath, 'new')]))
+  assert.deepEqual(pendingDigestBatches([group])[0].paths, [b.path])
+  assert.deepEqual(pendingDigestBatches([{ ...group, source: 'modelscope' }]), [])
+  b.origin!.lastDigestCheck = { status: 'unavailable', remoteSha: null, remoteSize: 100 }
+  b.localSha = b.origin!.localSha = 'observed'
+  group.rows = compareGroup(group, repo([remote(a.origin!.remotePath, 'old'), remote(b.origin!.remotePath)]))
+  assert.equal(group.rows[0].status, 'remoteUnhashed')
+  assert.deepEqual(pendingDigestBatches([group]), [])
+  assert.equal(compareGroup(group, repo([remote(a.origin!.remotePath, 'old'), remote(b.origin!.remotePath, 'observed')]))[0].status, 'current')
 })

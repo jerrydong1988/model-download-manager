@@ -300,7 +300,7 @@ export function LibraryTreeTable({
         >
           <FileIcon className={cx('h-4 w-4 shrink-0', visual.tone)} aria-hidden="true" />
           {/* 长文件名中间省略 + focus 完整路径 tooltip / 读屏全文（P1-5）。 */}
-          <PathText path={file.path} label={file.name} copyable={false} />
+          <PathText className="flex-1" path={file.path} label={file.name} copyable={false} />
           {duplicatePaths?.has(normalizeSlashes(file.path).toLowerCase()) ? (
             <Badge tone="amber">重复</Badge>
           ) : null}

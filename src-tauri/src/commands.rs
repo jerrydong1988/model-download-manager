@@ -198,6 +198,40 @@ pub async fn library_update_inventory(
 }
 
 #[tauri::command(rename_all = "camelCase")]
+pub async fn verify_library_digests(
+    state: tauri::State<'_, Arc<AppState>>,
+    source: Source,
+    repo_id: String,
+    revision: String,
+    paths: Vec<String>,
+    progress: tauri::ipc::Channel<serde_json::Value>,
+) -> Result<Vec<crate::library_origins::DigestReport>, String> {
+    let state = state.inner().clone();
+    let repo = sources::get_repo_detail(
+        &state.current_client(),
+        &state.current_settings(),
+        source,
+        &util::sanitize_repo_id(&repo_id)?,
+        Some(&revision),
+    )
+    .await?;
+    tokio::task::spawn_blocking(move || {
+        let roots = library_scan_roots(&state.current_settings());
+        crate::library_origins::verify_digests(
+            &state,
+            &roots,
+            &repo,
+            &paths,
+            |index, path, bytes| {
+                let _ = progress.send(serde_json::json!({"index":index,"path":path,"bytes":bytes}));
+            },
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command(rename_all = "camelCase")]
 pub async fn bind_reviewed_origins(
     state: tauri::State<'_, Arc<AppState>>,
     source: Source,

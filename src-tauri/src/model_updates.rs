@@ -1535,6 +1535,87 @@ mod tests {
     }
 
     #[test]
+    fn library_digest_batch_persists_verified_results_and_isolates_stale_files() {
+        use crate::library_origins::{
+            verify_digests, DigestOutcome, DigestStatus, Origin, OriginStore,
+        };
+        let f = Fixture::new();
+        let roots = [f.root.join("models")];
+        let names = [
+            "mt.gguf",
+            "different.gguf",
+            "masked.gguf",
+            "other-source.gguf",
+            "rebound.gguf",
+        ];
+        let paths: Vec<_> = names
+            .iter()
+            .map(|n| f.target(n).to_string_lossy().into_owned())
+            .collect();
+        let files: Vec<_> = names.iter().map(|n| (*n, b"same".as_slice())).collect();
+        let mut repo = f.repo(&files);
+        repo.files[2].sha256 = Some("*".repeat(64));
+        let mut records = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            f.put(name, if i == 1 { b"diff" } else { b"same" });
+            records.push(Origin {
+                group_only: false,
+                path: paths[i].clone(),
+                source: if i == 3 {
+                    Source::Huggingface
+                } else {
+                    repo.source
+                },
+                repo_id: repo.id.clone(),
+                revision: repo.revision.clone(),
+                remote_path: (*name).into(),
+                baseline_sha: (i == 1).then(|| hash(b"previous")),
+                baseline_size: Some(4),
+                local_sha: None,
+                last_digest_check: None,
+                recorded_at: 1,
+            });
+        }
+        f.state.origins.replace(&[], records).unwrap();
+        let checked = verify_digests(&f.state, &roots, &repo, &paths, |i, _, bytes| {
+            if i == 4 && bytes == 0 {
+                f.state.origins.replace(&paths[4..], vec![]).unwrap();
+            }
+        })
+        .unwrap();
+        let statuses: Vec<_> = checked
+            .iter()
+            .map(|r| match &r.outcome {
+                DigestOutcome::Checked { status } => Some(*status),
+                DigestOutcome::Failed { .. } => None,
+            })
+            .collect();
+        assert_eq!(
+            statuses,
+            [
+                Some(DigestStatus::Matched),
+                Some(DigestStatus::Different),
+                Some(DigestStatus::Unavailable),
+                None,
+                None
+            ]
+        );
+        let saved = OriginStore::new(&f.state.data_dir).snapshot().unwrap();
+        let get = |i: usize| saved.values().find(|o| o.path == paths[i]).unwrap();
+        assert_eq!(get(0).baseline_sha, Some(hash(b"same")));
+        assert_eq!(get(1).local_sha, Some(hash(b"diff")));
+        assert_eq!(get(1).baseline_sha, Some(hash(b"previous")));
+        assert_eq!(
+            get(1).last_digest_check.as_ref().unwrap().remote_sha,
+            Some(hash(b"same"))
+        );
+        assert_eq!(get(2).local_sha, Some(hash(b"same")));
+        assert!(get(2).baseline_sha.is_none());
+        assert!(get(3).last_digest_check.is_none());
+        assert_eq!(saved.len(), 4);
+    }
+
+    #[test]
     fn manually_bound_custom_filename_replaces_the_registered_path() {
         let f = Fixture::new();
         let root = f.root.join("models");

@@ -8,6 +8,7 @@
 
 import { Channel, invoke } from '@tauri-apps/api/core'
 import type { BindProgress, BindReport, ReviewGroup } from './bulkOrigins'
+import type { DigestReport } from './libraryUpdates'
 import { listen } from '@tauri-apps/api/event'
 import type {
   AppEventHandlers,
@@ -96,6 +97,16 @@ export function bindReviewedOrigins(source:Source,repoId:string,groups:ReviewGro
 
 export function searchRepos(args: SearchReposArgs): Promise<RepoSearchPage> {
   return invokeCmd<RepoSearchPage>('search_repos', { ...args })
+}
+
+export function verifyLibraryDigests(
+  batch: { source: Source; repoId: string; revision: string; paths: string[] },
+  onProgress: (p: BindProgress & { index: number }) => void,
+): Promise<DigestReport[]> {
+  if (mockBridge) return invokeCmd('verify_library_digests', batch)
+  const progress = new Channel<BindProgress & { index: number }>()
+  progress.onmessage = onProgress
+  return invokeCmd('verify_library_digests', { ...batch, progress })
 }
 
 export function getRepoDetail(

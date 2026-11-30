@@ -17,12 +17,24 @@ export interface PathTextProps {
   copyLabel?: string
 }
 
-/** 中间省略：保留头尾字符，超出预算时用 … 连接。 */
-function middleEllipsis(text: string, maxChars: number): string {
-  if (text.length <= maxChars) return text
-  const head = Math.max(6, Math.ceil((maxChars - 1) * 0.36))
-  const tail = Math.max(6, maxChars - 1 - head)
-  return `${text.slice(0, head)}…${text.slice(-tail)}`
+function fitPath(text: string, width: number, context: CanvasRenderingContext2D): string {
+  if (context.measureText(text).width <= width) return text
+  const chars = Array.from(text)
+  let low = 0
+  let high = chars.length - 1
+  let best = '…'
+  while (low <= high) {
+    const count = Math.floor((low + high) / 2)
+    const head = Math.ceil(count * 0.36)
+    const candidate = chars.slice(0, head).join('') + '…' + chars.slice(chars.length - count + head).join('')
+    if (context.measureText(candidate).width <= width) {
+      best = candidate
+      low = count + 1
+    } else {
+      high = count - 1
+    }
+  }
+  return best
 }
 
 /**
@@ -50,18 +62,14 @@ export function PathText({
   useEffect(() => {
     const element = measureRef.current
     if (!element) return
+    const context = document.createElement('canvas').getContext('2d')
+    if (!context) return
     const compute = () => {
       const width = element.clientWidth
       if (!width) return
       const style = window.getComputedStyle(element)
-      const canvas = document.createElement('canvas')
-      const context = canvas.getContext('2d')
-      if (!context) return
       context.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`
-      // 中文字宽约等于字号，取较宽字符做保守估算。
-      const charWidth = Math.max(6, context.measureText('中').width)
-      const maxChars = Math.max(10, Math.floor(width / charWidth))
-      setDisplay(middleEllipsis(text, maxChars))
+      setDisplay(fitPath(text, width, context))
     }
     compute()
     const observer = new ResizeObserver(compute)
@@ -103,6 +111,7 @@ export function PathText({
       <span
         ref={measureRef}
         tabIndex={0}
+        title={path}
         onFocus={() => setTooltipOpen(true)}
         onBlur={() => setTooltipOpen(false)}
         aria-describedby={descriptionId}

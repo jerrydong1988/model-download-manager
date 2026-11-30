@@ -171,6 +171,7 @@ export function createMockBridge(): MockBridge {
   const updateFixture = params.get('update') === '1'
   let modelJobs: ModelUpdate[] = []
   const libraryOrigins = new Map<string, import('../lib/libraryUpdates').Origin>()
+  const digestNames = ['MTP/mtp-Qwen3.8-Flash-Next-shared-Q4_K_M.gguf', 'changed.gguf', 'masked.gguf']
   const fixtureShards = [1, 2, 3].map(i => `UD-IQ4_XS/model-0000${i}-of-00003.gguf`)
 
   const mockUpdateInfo = (): UpdateInfo => ({
@@ -189,6 +190,13 @@ export function createMockBridge(): MockBridge {
   let library: LocalFile[] = multiRootFixture
     ? [...createMockLibrary(settings), ...createMultiRootLibrary(settings)]
     : createMockLibrary(settings)
+  if (params.has('verifyDigests')) {
+    library = digestNames.map(remotePath => ({
+      name: remotePath.split('/').pop()!, rootDir: settings.downloadDir,
+      path: settings.downloadDir + '/org/digest/' + remotePath,
+      size: 4, modifiedAt: Date.now(), kind: 'weight',
+    }))
+  }
 
   // ?mock=1&biglibrary=1 追加 500+ 文件压力数据，用于验证窗口化渲染。
   if (params.get('biglibrary') === '1') {
@@ -415,6 +423,13 @@ export function createMockBridge(): MockBridge {
 
       case 'get_repo_detail': {
         const { source, repoId, revision } = args as unknown as GetRepoDetailArgs
+        if (params.has('verifyDigests') && repoId === 'org/digest') {
+          const files = digestNames.map((path, i) => ({
+            path, name: path.split('/').pop(), kind: 'weight', size: 4,
+            sha256: i === 2 ? null : 'a'.repeat(64),
+          }))
+          return result({ source, id: repoId, revision, files })
+        }
         if (params.has('bulkOrigins') && ['org/demo','org/solo'].includes(repoId)) {
           if(repoId==='org/solo' && source==='modelscope')throw Error('HTTP 404')
           const files=(repoId==='org/demo'?['a.gguf','MTP/mmproj.gguf','older.gguf']:['solo.gguf']).map(path=>({
@@ -426,6 +441,16 @@ export function createMockBridge(): MockBridge {
       }
 
       case 'library_update_inventory': {
+        if (params.has('verifyDigests')) {
+          if (!libraryOrigins.size) for (const remotePath of digestNames) {
+            const path = settings.downloadDir + '/org/digest/' + remotePath
+            libraryOrigins.set(path, { path, repoId: 'org/digest', source: 'huggingface', revision: 'weights-v2',
+              remotePath, localSha: null, baselineSha: null, baselineSize: 4 })
+          }
+          return result([...libraryOrigins.values()].map(origin => ({
+            path: origin.path, origin, size: 4, rootDir: settings.downloadDir, busy: false, localSha: origin.localSha,
+          })))
+        }
         if(params.get('checkLibrary') === '1' && !libraryOrigins.size) {
           const id='Qwen/Qwen2.5-7B-Instruct'; const listed=getMockRepoDetail('huggingface',id,'main').files.filter(f=>f.kind==='weight').slice(0,2)
           for(const f of listed){const path=settings.downloadDir+'/'+id+'/'+f.path;libraryOrigins.set(path,{path,source:'huggingface',repoId:id,revision:'main',remotePath:f.path,baselineSha:'old',baselineSize:1,localSha:'old'})}
@@ -440,6 +465,17 @@ export function createMockBridge(): MockBridge {
           return result([...tracked,...demo.filter(p=>!libraryOrigins.has(p)).map(path=>({path,size:1,rootDir:settings.downloadDir,busy:false,localSha:null,origin:null}))])
         }
         return result([...tracked,...library.filter(f=>f.kind==='weight' && !libraryOrigins.has(f.path)).map(f=>({path:f.path,size:f.size,rootDir:f.rootDir,busy:false,localSha:null,origin:null}))])
+      }
+      case 'verify_library_digests': {
+        return result((args?.paths as string[]).map(path => {
+          const origin = libraryOrigins.get(path)!
+          const status = path.endsWith('masked.gguf') ? 'unavailable' : path.endsWith('changed.gguf') ? 'different' : 'matched'
+          const remoteSha = status === 'unavailable' ? null : 'a'.repeat(64)
+          origin.localSha = status === 'matched' ? remoteSha : 'b'.repeat(64)
+          if (status === 'matched') origin.baselineSha = remoteSha
+          origin.lastDigestCheck = { status, remoteSha, remoteSize: 4 }
+          return { path, status }
+        }))
       }
       case 'bind_library_source': {
         const {path,source,revision,repoId,remotePath}=args as {path:string;source:Source;revision:string;repoId:string;remotePath:string}

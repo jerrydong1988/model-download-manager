@@ -70,7 +70,25 @@ pub struct Origin {
     pub baseline_sha: Option<String>,
     pub baseline_size: Option<u64>,
     pub local_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_digest_check: Option<DigestCheck>,
     pub recorded_at: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DigestCheck {
+    pub status: DigestStatus,
+    pub remote_sha: Option<String>,
+    pub remote_size: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DigestStatus {
+    Matched,
+    Different,
+    Unavailable,
 }
 
 fn key(path: &str) -> String {
@@ -115,12 +133,121 @@ impl Origin {
             },
             baseline_sha: sha,
             baseline_size: (task.total_size > 0).then_some(task.total_size),
+            last_digest_check: None,
             recorded_at: task.completed_at.unwrap_or(task.added_at),
         })
     }
 }
 
 type Entries = HashMap<String, Origin>;
+
+#[derive(Serialize)]
+pub struct DigestReport {
+    pub path: String,
+    #[serde(flatten)]
+    pub outcome: DigestOutcome,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum DigestOutcome {
+    Checked { status: DigestStatus },
+    Failed { error: String },
+}
+
+fn ensure_idle(state: &AppState, path: &Path, tasks: &[DownloadTask]) -> Result<(), String> {
+    if state.model_updates.reserves(path)
+        || tasks.iter().any(|t| {
+            (!t.is_terminal() || t.verify_status == VerifyStatus::Pending)
+                && util::task_paths_conflict(path, Path::new(&t.save_path))
+        })
+    {
+        return Err(format!("文件正被任务使用：{}", path.display()));
+    }
+    Ok(())
+}
+
+pub fn verify_digests(
+    state: &AppState,
+    roots: &[PathBuf],
+    repo: &crate::models::RepoDetail,
+    paths: &[String],
+    progress: impl Fn(usize, &str, u64),
+) -> Result<Vec<DigestReport>, String> {
+    let origins = state.origins.snapshot()?;
+    let manifest: HashMap<_, _> = repo.files.iter().map(|f| (f.path.as_str(), f)).collect();
+    let mut reports = Vec::with_capacity(paths.len());
+    for (index, path) in paths.iter().enumerate() {
+        let checked = (|| -> Result<DigestStatus, String> {
+            let id = key(path);
+            let origin = origins.get(&id).ok_or("来源记录已移除，请重新检查")?;
+            if origin.group_only
+                || origin.source != repo.source
+                || origin.repo_id != repo.id
+                || origin.revision != repo.revision
+            {
+                return Err("来源或分片对应关系已改变，请重新检查".into());
+            }
+            let remote = manifest
+                .get(origin.remote_path.as_str())
+                .ok_or("原仓库已移除此路径")?;
+            let local = library::resolve_scan_path(Path::new(path), roots)?;
+            ensure_idle(state, &local, &state.tasks_snapshot())?;
+            let stamp = integrity::FileStamp::at(&local)?;
+            progress(index, path, 0);
+            let actual = state
+                .digests
+                .digest_with_progress(&local, |n| progress(index, path, n))?;
+            let size = local.metadata().map_err(|e| e.to_string())?.len();
+            let expected = remote
+                .sha256
+                .as_deref()
+                .and_then(integrity::normalize_sha256);
+            let status = match &expected {
+                Some(sha) if sha == &actual && (remote.size == 0 || size == remote.size) => {
+                    DigestStatus::Matched
+                }
+                Some(_) => DigestStatus::Different,
+                None => DigestStatus::Unavailable,
+            };
+            let _guard = state.enqueue_lock.lock().unwrap();
+            ensure_idle(state, &local, &state.tasks_snapshot())?;
+            if integrity::FileStamp::at(&local)? != stamp {
+                return Err("核对期间文件已变化，请重新检查".into());
+            }
+            state.origins.access(|entries| {
+                let entry = entries
+                    .get_mut(&id)
+                    .filter(|o| **o == *origin)
+                    .ok_or("核对期间来源记录已改变，请重新检查")?;
+                if status == DigestStatus::Matched {
+                    entry.baseline_sha = expected.clone();
+                    entry.baseline_size = Some(size);
+                }
+                entry.local_sha = Some(actual);
+                entry.last_digest_check = Some(DigestCheck {
+                    status,
+                    remote_sha: expected,
+                    remote_size: remote.size,
+                });
+                entry.recorded_at = util::now_millis().max(entry.recorded_at.saturating_add(1));
+                Ok(((), true))
+            })?;
+            progress(index, path, size);
+            Ok(status)
+        })();
+        let outcome = match checked {
+            Ok(status) => DigestOutcome::Checked { status },
+            Err(error) => DigestOutcome::Failed { error },
+        };
+        reports.push(DigestReport {
+            path: path.clone(),
+            outcome,
+        });
+    }
+    Ok(reports)
+}
+
 pub struct OriginStore {
     file: PathBuf,
     entries: Mutex<Option<Entries>>,
@@ -571,6 +698,7 @@ fn save_checked(
             baseline_sha: sha.filter(|_| matches),
             baseline_size: matches.then_some(size),
             local_sha: Some(local_sha),
+            last_digest_check: None,
             recorded_at: util::now_millis(),
         });
     }
@@ -580,14 +708,7 @@ fn save_checked(
         if integrity::FileStamp::at(path)? != stamp {
             return Err(format!("核对期间文件已变化：{}，请重试", path.display()));
         }
-        if state.model_updates.reserves(path)
-            || tasks.iter().any(|t| {
-                (!t.is_terminal() || t.verify_status == VerifyStatus::Pending)
-                    && util::task_paths_conflict(path, Path::new(&t.save_path))
-            })
-        {
-            return Err(format!("文件正被任务使用：{}", path.display()));
-        }
+        ensure_idle(state, path, &tasks)?;
     }
     if review.is_some() {
         state.origins.record_tasks(&tasks)?;

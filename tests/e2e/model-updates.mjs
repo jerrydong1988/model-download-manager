@@ -4,6 +4,14 @@ const client = await connect(19325)
 try {
   await client.startCapture()
   await client.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false })
+  const updateCard = 'document.querySelector("[aria-label=模型权重更新]")'
+  const click = async (label, scope = 'document') => client.evaluate(`[...${scope}.querySelectorAll('button')].find(b => b.innerText.trim() === ${JSON.stringify(label)})?.click()`)
+  const openResult = async (repoId) => {
+    const button = `document.querySelector('button[aria-label="打开仓库 ${repoId}"]')`
+    await client.waitFor(`!!${button}`)
+    await client.evaluate(`${button}.click()`)
+    await client.waitFor(`document.querySelector('.repo-detail h2')?.textContent === ${JSON.stringify(repoId)}`)
+  }
   for (const cross of [false, true]) {
     await client.navigate(`http://127.0.0.1:4173/?mock=1&modelUpdates=1&modelCross=${cross ? 1 : 0}#/browse`)
     const repo = 'document.querySelector(\'button[aria-label="打开仓库 Qwen/Qwen2.5-7B-Instruct"]\')'
@@ -18,14 +26,20 @@ try {
     await client.waitFor('document.querySelector("[role=dialog]")?.innerText.includes("需要暂存")')
     if (cross) assert.ok((await client.evaluate('document.querySelector("[role=dialog]").innerText')).includes('ModelScope → HuggingFace'))
     await client.evaluate("[...document.querySelectorAll('[role=dialog] button')].find(b => b.innerText.trim() === '下载并替换').click()")
-    await client.waitFor('document.querySelector("[aria-label=模型权重更新]")?.innerText.includes("更新完成")')
+    await client.waitFor(`${updateCard}?.innerText.includes("下载新版")`)
+    await client.waitFor(`!${updateCard}`)
+    await click('返回搜索结果')
+    await openResult('BAAI/bge-m3')
+    assert.equal(await client.evaluate(`!!${updateCard}`), false)
+    await click('返回搜索结果')
+    await openResult('Qwen/Qwen2.5-7B-Instruct')
+    assert.equal(await client.evaluate(`!!${updateCard}`), false)
     const calls = await client.evaluate('window.__MDM_MOCK_CALLS__')
     assert.equal(calls.filter(c => c.command === 'model_update_action' && c.args.action === 'start').length, 1)
     assert.equal(calls.filter(c => c.command === 'start_downloads').length, 0)
     console.log(`Passed: ${cross ? 'cross-source replacement' : 'same-source update'} completes through the repository UI`)
   }
   await client.navigate('http://127.0.0.1:4173/?mock=1&modelUpdates=1&holdModelUpdate=1#/browse')
-  const click = async (label, scope = 'document') => client.evaluate(`[...${scope}.querySelectorAll('button')].find(b => b.innerText.trim() === ${JSON.stringify(label)})?.click()`)
   await client.waitFor('!!document.querySelector(\'button[aria-label="打开仓库 Qwen/Qwen2.5-7B-Instruct"]\')')
   await client.evaluate('document.querySelector(\'button[aria-label="打开仓库 Qwen/Qwen2.5-7B-Instruct"]\').click()')
   await client.waitFor("[...document.querySelectorAll('button')].some(b=>b.innerText.trim()==='更新已下载文件')")
@@ -34,6 +48,13 @@ try {
   await click('检查更新方案', 'document.querySelector("[role=dialog]")')
   await client.waitFor('document.querySelector("[role=dialog]")?.innerText.includes("需要暂存")')
   await click('下载并替换', 'document.querySelector("[role=dialog]")')
+  await client.waitFor(`${updateCard}?.innerText.includes("下载新版")`)
+  await click('返回搜索结果')
+  await openResult('BAAI/bge-m3')
+  assert.equal(await client.evaluate(`!!${updateCard}`), false)
+  await click('返回搜索结果')
+  await openResult('Qwen/Qwen2.5-7B-Instruct')
+  await client.waitFor(`${updateCard}?.innerText.includes("下载新版")`)
   await client.evaluate('document.querySelector(\'nav button[aria-label="下载队列"]\').click()')
   const page = 'document.querySelector(\'[data-page="downloads"]\')'
   await client.waitFor(`${page}?.querySelectorAll('[data-model-update]').length >= 2`)

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { Source } from '../../types'
 import { getRepoDetail, invokeCmd, toErrorText } from '../../lib/ipc'
 import {
@@ -15,27 +15,70 @@ import { modelUpdateAction, type ModelUpdate } from '../../lib/modelUpdates'
 import { useAppStore } from '../../store/appStore'
 import { Button } from '../ui/Button'
 import { ConfirmDialog } from '../ui/ConfirmDialog'
+import { bindingGroups, suggestedRemotePath, type BindResult } from '../../lib/bindPath'
 
 const canUpdate = (row: CheckRow) => ['update', 'repair', 'different', 'incomplete'].includes(row.status)
 
-function BindSource({ file, close, saved }: { file: InventoryFile; close: () => void; saved: () => void }) {
+function BindSource({
+  files,
+  close,
+  saved,
+}: {
+  files: InventoryFile[]
+  close: () => void
+  saved: () => void
+}) {
+  const file = files[0]
+  const batch = files.length > 1
   const [source, setSource] = useState<Source>('huggingface')
   const [repo, setRepo] = useState('')
   const [revision, setRevision] = useState('main')
-  const [remote, setRemote] = useState(file.path.split(/[\\/]/).pop() ?? '')
+  const [editedPath, setEditedPath] = useState<string | null>(null)
+  const [choice, setChoice] = useState('')
+  const [options, setOptions] = useState<string[]>([])
+  const [preview, setPreview] = useState<string[]>([])
+  const [regrouped, setRegrouped] = useState(false)
+  const remote = editedPath ?? suggestedRemotePath(file.path, file.rootDir, repo)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const clearChoices = () => {
+    setChoice('')
+    setOptions([])
+    setPreview([])
+    setRegrouped(false)
+    setError('')
+  }
   const submit = async () => {
+    if (options.length && !choice) {
+      setError('请先选择仓库内的完整路径。')
+      return
+    }
     setBusy(true)
     setError('')
     try {
-      await invokeCmd('bind_library_source', {
+      const result = await invokeCmd<BindResult>('bind_library_source', {
         path: file.path,
         source,
         repoId: repo.trim(),
         revision: revision.trim(),
         remotePath: remote.trim(),
+        exactPath: Boolean(choice),
+        shardPaths: batch ? files.map((f) => f.path) : undefined,
+        approvedPaths: preview.length ? preview : undefined,
       })
+      if (result.status === 'choose') {
+        setPreview([])
+        setChoice('')
+        setOptions(result.paths)
+        setError(result.paths.length ? result.message : '该分支没有可关联的权重文件。')
+        return
+      }
+      if (result.status === 'preview') {
+        setOptions([])
+        setPreview(result.paths)
+        setRegrouped(Boolean(result.regrouped))
+        return
+      }
       saved()
     } catch (e) {
       setError(toErrorText(e))
@@ -47,15 +90,17 @@ function BindSource({ file, close, saved }: { file: InventoryFile; close: () => 
   return (
     <ConfirmDialog
       open
-      title="关联权重来源"
+      title={batch ? `关联 ${files.length} 个分片` : '关联权重来源'}
       description={file.path}
       tone="primary"
-      confirmLabel="核对并关联"
+      confirmLabel={
+        batch ? (preview.length ? `确认关联 ${files.length} 个分片` : '查看分片对应关系') : '核对并关联'
+      }
       busy={busy}
       onClose={close}
       onConfirm={() => void submit()}
     >
-      <div className="space-y-2 text-secondary">
+      <fieldset disabled={busy} className="min-w-0 space-y-2 text-secondary">
         <label className="block">
           来源
           <select
@@ -65,6 +110,7 @@ function BindSource({ file, close, saved }: { file: InventoryFile; close: () => 
               const s = e.target.value as Source
               setSource(s)
               setRevision(defaultRevisionFor(s))
+              clearChoices()
             }}
           >
             <option value="huggingface">HuggingFace</option>
@@ -77,23 +123,95 @@ function BindSource({ file, close, saved }: { file: InventoryFile; close: () => 
             className={field}
             placeholder="组织/仓库名"
             value={repo}
-            onChange={(e) => setRepo(e.target.value)}
+            onChange={(e) => {
+              setRepo(e.target.value)
+              clearChoices()
+            }}
           />
         </label>
         <label className="block">
           跟踪分支或版本
-          <input className={field} value={revision} onChange={(e) => setRevision(e.target.value)} />
+          <input
+            className={field}
+            value={revision}
+            onChange={(e) => {
+              setRevision(e.target.value)
+              clearChoices()
+            }}
+          />
         </label>
         <label className="block">
-          仓库内文件路径
-          <input className={field} value={remote} onChange={(e) => setRemote(e.target.value)} />
+          {batch ? '首个本地分片对应的仓库路径' : '仓库内文件路径'}
+          <input
+            className={field}
+            value={remote}
+            placeholder="例如 MTP/model.gguf"
+            onChange={(e) => {
+              setEditedPath(e.target.value)
+              clearChoices()
+            }}
+          />
         </label>
+        {options.length > 0 && (
+          <label className="block">
+            选择远端权重
+            <select
+              className={field}
+              value={choice}
+              onChange={(e) => {
+                setChoice(e.target.value)
+                if (e.target.value) {
+                  setEditedPath(e.target.value)
+                  setError('')
+                }
+              }}
+            >
+              <option value="">请选择仓库内的完整路径</option>
+              {options.map((path) => (
+                <option key={path} value={path}>
+                  {path}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        {preview.length > 0 && (
+          <div className="max-h-48 overflow-y-auto text-meta" aria-label="分片对应关系">
+            {regrouped ? (
+              <>
+                <p>
+                  本地 {files.length} 片 → 远端 {preview.length}{' '}
+                  片。关联后可检查整组更新；下载替换由你另行确认。
+                </p>
+                <p className="mt-2 font-medium">本地分片</p>
+                {files.map((f) => (
+                  <p className="break-all" key={f.path}>
+                    {f.path.split(/[\\/]/).pop()}
+                  </p>
+                ))}
+                <p className="mt-2 font-medium">当前远端分片</p>
+                {preview.map((path) => (
+                  <p className="break-all" key={path}>
+                    {path}
+                  </p>
+                ))}
+              </>
+            ) : (
+              preview.map((path, index) => (
+                <p className="my-2 break-all" key={path}>
+                  {files[index].path.split(/[\\/]/).pop()} → {path}
+                </p>
+              ))
+            )}
+          </div>
+        )}
+        {busy && batch && preview.length > 0 && <p role="status">正在核对本地分片…</p>}
         {error && (
           <p role="alert" className="text-danger">
             {error}
           </p>
         )}
-      </div>
+      </fieldset>
     </ConfirmDialog>
   )
 }
@@ -115,7 +233,8 @@ export function LibraryUpdateCheck({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [plans, setPlans] = useState<ModelUpdate[]>([])
-  const [binding, setBinding] = useState<InventoryFile | null>(null)
+  const [binding, setBinding] = useState<InventoryFile[] | null>(null)
+  const unknownGroups = useMemo(() => bindingGroups(unknown), [unknown])
   const [repeat, setRepeat] = useState(0)
   const [limits, setLimits] = useState<Record<string, number>>({})
   const revealMore = (id: string) => setLimits((old) => ({ ...old, [id]: (old[id] ?? 50) + 100 }))
@@ -412,22 +531,49 @@ export function LibraryUpdateCheck({
         {unknown.length > 0 && (
           <details>
             <summary className="cursor-pointer text-secondary">来源未知 · {unknown.length} 个文件</summary>
-            {unknown.slice(0, limits.unknown ?? 50).map((f) => (
-              <div key={f.path} className="flex items-center gap-2 text-meta">
-                <span className="min-w-0 flex-1 truncate" title={f.path}>
-                  {f.path}
-                </span>
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  disabled={f.busy || controlsBusy}
-                  onClick={() => setBinding(f)}
-                >
-                  关联来源
-                </Button>
-              </div>
-            ))}
-            {unknown.length > (limits.unknown ?? 50) && (
+            {unknownGroups.slice(0, limits.unknown ?? 50).map((group) => {
+              const rows = group.map((f) => (
+                <div key={f.path} className="flex items-center gap-2 text-meta">
+                  <span className="min-w-0 flex-1 truncate" title={f.path}>
+                    {f.path}
+                  </span>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    disabled={f.busy || controlsBusy}
+                    onClick={() => setBinding([f])}
+                  >
+                    关联来源
+                  </Button>
+                </div>
+              ))
+              if (group.length === 1) return rows[0]
+              return (
+                <div key={group[0].path} className="my-1 rounded-control border border-line px-2 py-1">
+                  <div className="flex items-center justify-between gap-2 text-secondary">
+                    <span className="min-w-0 truncate" title={group[0].path}>
+                      {group[0].path
+                        .split(/[\\/]/)
+                        .pop()
+                        ?.replace(/-\d+-of-\d+(?=\.)/i, '')}
+                    </span>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      disabled={controlsBusy || group.some((f) => f.busy)}
+                      onClick={() => setBinding(group)}
+                    >
+                      关联 {group.length} 个分片
+                    </Button>
+                  </div>
+                  <details>
+                    <summary className="cursor-pointer text-meta text-fg-secondary">查看分片</summary>
+                    {rows}
+                  </details>
+                </div>
+              )
+            })}
+            {unknownGroups.length > (limits.unknown ?? 50) && (
               <Button size="xs" variant="ghost" onClick={() => revealMore('unknown')}>
                 显示更多文件
               </Button>
@@ -437,7 +583,7 @@ export function LibraryUpdateCheck({
       </div>
       {binding && (
         <BindSource
-          file={binding}
+          files={binding}
           close={() => setBinding(null)}
           saved={() => {
             setBinding(null)

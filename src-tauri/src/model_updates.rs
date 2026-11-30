@@ -213,7 +213,7 @@ impl UpdateStore {
 
 /// The part number and count are deliberately excluded so a new shard layout
 /// replaces the previously tracked group as well as same-name files.
-fn shard(path: &str) -> Option<(String, usize, usize)> {
+pub(crate) fn shard(path: &str) -> Option<(String, usize, usize)> {
     let (stem, ext) = path.rsplit_once('.')?;
     let (prefix, count) = stem.rsplit_once("-of-")?;
     let (name, index) = prefix.rsplit_once('-')?;
@@ -1308,6 +1308,155 @@ mod tests {
             std::fs::read(reopened.data_dir.join("library-origins.json")).unwrap(),
             b"{broken"
         );
+    }
+
+    #[test]
+    fn shard_binding_previews_then_commits_all_origins_or_none() {
+        use crate::library_origins::{bind_files, BindResult};
+        let f = Fixture::new();
+        let roots = [f.root.join("models")];
+        let names = [
+            "UD-IQ4_XS/m-00001-of-00003.gguf",
+            "UD-IQ4_XS/m-00002-of-00003.gguf",
+            "UD-IQ4_XS/m-00003-of-00003.gguf",
+        ];
+        for name in names {
+            f.put(name, b"abcd");
+        }
+        let paths = names.map(|p| f.target(p).to_string_lossy().into_owned());
+        let manifest = f.repo(&names.map(|p| (p, b"abcd".as_slice()))).files;
+        let bind = |approved: Option<&[String]>, files: Vec<RepoFile>| {
+            bind_files(
+                &f.state,
+                &roots,
+                &paths,
+                Source::Huggingface,
+                "org/model",
+                "main",
+                files,
+                names[0],
+                Some(true),
+                approved,
+            )
+        };
+        let BindResult::Preview {
+            paths: approved, ..
+        } = bind(None, manifest.clone()).unwrap()
+        else {
+            panic!("expected preview")
+        };
+        assert_eq!(approved, names);
+        assert!(f.state.origins.snapshot().unwrap().is_empty());
+        assert!(bind(Some(&approved), manifest[..2].to_vec()).is_err());
+        let third = f.target(names[2]);
+        std::fs::remove_file(&third).unwrap();
+        std::fs::create_dir(&third).unwrap();
+        assert!(bind(Some(&approved), manifest.clone()).is_err());
+        assert!(f.state.origins.snapshot().unwrap().is_empty());
+        std::fs::remove_dir(&third).unwrap();
+        f.put(names[2], b"abcd");
+        assert!(matches!(
+            bind(Some(&approved), manifest).unwrap(),
+            BindResult::Bound
+        ));
+        let saved = f.state.origins.snapshot().unwrap();
+        assert_eq!(saved.len(), 3);
+        for name in names {
+            let o = saved.values().find(|o| o.remote_path == name).unwrap();
+            assert_eq!(Path::new(&o.path), f.target(name));
+            assert_eq!(o.baseline_sha, Some(hash(b"abcd")));
+        }
+    }
+
+    #[test]
+    fn bind_three_local_shards_to_four_remote_shards_then_update() {
+        use crate::library_origins::{bind_files, selected_origins, BindResult};
+        let f = Fixture::new();
+        let roots = [f.root.join("models")];
+        let old_names = (1..=3)
+            .map(|i| format!("UD-IQ4_XS/m-{i:05}-of-00003.gguf"))
+            .collect::<Vec<_>>();
+        let new_names = (1..=4)
+            .map(|i| format!("UD-IQ4_XS/m-{i:05}-of-00004.gguf"))
+            .collect::<Vec<_>>();
+        let entries: Vec<_> = new_names
+            .iter()
+            .map(|p| (p.as_str(), b"new!".as_slice()))
+            .collect();
+        let paths = old_names
+            .iter()
+            .map(|p| {
+                f.put(p, b"old!");
+                f.target(p).to_string_lossy().into_owned()
+            })
+            .collect::<Vec<_>>();
+        let bind = |approved: Option<&[String]>| {
+            bind_files(
+                &f.state,
+                &roots,
+                &paths,
+                Source::Huggingface,
+                "org/model",
+                "main",
+                f.repo(&entries).files,
+                &old_names[0],
+                Some(false),
+                approved,
+            )
+        };
+        let BindResult::Preview {
+            paths: preview,
+            regrouped: true,
+        } = bind(None).unwrap()
+        else {
+            panic!("layout difference must be explicit")
+        };
+        assert_eq!(preview, new_names);
+        assert!(f.state.origins.snapshot().unwrap().is_empty());
+        assert!(matches!(bind(Some(&preview)).unwrap(), BindResult::Bound));
+        let mapped = selected_origins(
+            &f.state,
+            &roots,
+            &paths,
+            Source::Huggingface,
+            "org/model",
+            "main",
+        )
+        .unwrap();
+        assert_eq!(mapped.len(), 3);
+        assert!(mapped.iter().all(|o| o.group_only
+            && o.baseline_sha.is_none()
+            && o.local_sha == Some(hash(b"old!"))));
+        for (name, origin) in old_names.iter().zip(&mapped) {
+            assert_eq!(&origin.remote_path, name);
+            assert_eq!(std::fs::read(f.target(name)).unwrap(), b"old!");
+        }
+        let mut repo = f.repo(&entries);
+        repo.source = Source::Huggingface;
+        repo.revision = "main".into();
+        let mut job = prepare_for_targets(
+            &f.state,
+            repo,
+            "main".into(),
+            "https://example.com".into(),
+            roots[0].to_str().unwrap(),
+            &new_names,
+            &mapped,
+        )
+        .unwrap();
+        assert_eq!(job.files.iter().filter(|f| f.remove).count(), 3);
+        assert_eq!(job.files.iter().filter(|f| !f.remove).count(), 4);
+        f.stage(&mut job, &entries);
+        publish(&f.state, &job).unwrap();
+        assert!(old_names.iter().all(|p| !f.target(p).exists()));
+        assert!(new_names.iter().all(|p| f.target(p).exists()));
+        assert!(f
+            .state
+            .origins
+            .snapshot()
+            .unwrap()
+            .values()
+            .all(|o| !o.group_only));
     }
 
     #[test]

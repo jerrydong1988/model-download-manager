@@ -61,7 +61,7 @@ fn hash_reader(mut file: impl Read) -> Result<String, String> {
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct FileStamp {
+pub(crate) struct FileStamp {
     size: u64,
     modified: SystemTime,
     created: Option<SystemTime>,
@@ -72,6 +72,10 @@ struct FileStamp {
 }
 
 impl FileStamp {
+    pub(crate) fn at(path: &Path) -> Result<Self, String> {
+        let file = File::open(path).map_err(|e| format!("无法打开 {}：{e}", path.display()))?;
+        Self::read(&file).ok_or_else(|| format!("无法核对文件状态：{}", path.display()))
+    }
     fn read(file: &File) -> Option<Self> {
         let metadata = file.metadata().ok()?;
         #[cfg(unix)]

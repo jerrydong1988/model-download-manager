@@ -71,4 +71,42 @@ try {
   await client.waitFor("location.hash === '#/downloads'")
   assert.ok((await client.evaluate('window.__MDM_MOCK_CALLS__')).some(c=>c.command==='prepare_model_update' && c.args.libraryPaths.length>0))
   console.log('Passed: library check fetches original repository once and queues confirmed weights')
+  await client.navigate('http://127.0.0.1:4173/?mock=1&bindSubdir=1&regroup=1#/library')
+  await client.waitFor(`[...${libraryPage}?.querySelectorAll('button:enabled') ?? []].some(b => b.innerText.trim() === '检查权重更新')`)
+  await click('检查权重更新', libraryPage)
+  await client.waitFor(`[...${panel}?.querySelectorAll('summary') ?? []].some(el => el.innerText.includes('来源未知'))`)
+  await client.evaluate(`[...${panel}.querySelectorAll('summary')].find(el=>el.innerText.includes('来源未知')).click()`)
+  await click('关联来源',panel)
+  const dialog = 'document.querySelector("[role=dialog]")'
+  await client.waitFor(`${dialog}?.innerText.includes('关联权重来源')`)
+  const fillBinding = async (label, value) => client.evaluate(`(() => {
+    const input = [...${dialog}.querySelectorAll('label')].find(el=>el.firstChild.textContent.trim() === ${JSON.stringify(label)}).querySelector('input');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,${JSON.stringify(value)});
+    input.dispatchEvent(new Event('input',{bubbles:true}));
+  })()`)
+  await fillBinding('仓库','Qwen/Qwen2.5-7B-Instruct')
+  await fillBinding('仓库内文件路径','model.gguf')
+  await click('核对并关联',dialog)
+  await client.waitFor(`${dialog}?.querySelectorAll('select').length === 2`)
+  const chooser = `${dialog}.querySelectorAll('select')[1]`
+  assert.deepEqual(await client.evaluate(`[...${chooser}.options].map(o=>o.value).filter(Boolean)`),['MTP/model.gguf','other/model.gguf'])
+  await client.evaluate(`{const select=${chooser}; select.value='MTP/model.gguf'; select.dispatchEvent(new Event('change',{bubbles:true}));}`)
+  await click('核对并关联',dialog)
+  await client.waitFor(`!${dialog}`)
+  const requests = await client.evaluate("window.__MDM_MOCK_CALLS__.filter(c=>c.command==='bind_library_source')")
+  assert.deepEqual(requests.map(r=>[r.args.remotePath,r.args.exactPath]),[['model.gguf',false],['MTP/model.gguf',true]])
+  console.log('Passed: ambiguous basename prompts a choice and binds the selected repository path')
+  await client.waitFor(`[...${panel}?.querySelectorAll('summary') ?? []].some(el=>el.innerText.includes('来源未知'))`)
+  await client.evaluate(`{const summary=[...${panel}.querySelectorAll('summary')].find(el=>el.innerText.includes('来源未知')); if (!summary.parentElement.open) summary.click();}`)
+  await client.waitFor(`[...${panel}.querySelectorAll('button:enabled')].some(b=>b.innerText.trim()==='关联 3 个分片')`)
+  await click('关联 3 个分片',panel)
+  await fillBinding('仓库','Qwen/Qwen2.5-7B-Instruct')
+  await click('查看分片对应关系',dialog)
+  await client.waitFor(`${dialog}?.querySelector('[aria-label="分片对应关系"]')?.innerText.includes('本地 3 片 → 远端 4 片')`)
+  await click('确认关联 3 个分片',dialog)
+  await client.waitFor(`!${dialog}`)
+  const bound = await client.evaluate("window.__MDM_MOCK_CALLS__.filter(c=>c.command==='bind_library_source').at(-1).args")
+  assert.deepEqual(bound.approvedPaths, [1,2,3,4].map(i=>`UD-IQ4_XS/model-0000${i}-of-00004.gguf`))
+  assert.equal(bound.shardPaths.length,3)
+  console.log('Passed: three local shards track the four-shard remote group after explicit confirmation')
 } finally { await client.close() }

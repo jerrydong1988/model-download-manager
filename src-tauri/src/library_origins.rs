@@ -2,13 +2,66 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use crate::models::RepoFile;
 use crate::models::{DownloadTask, FileKind, Source, TaskStatus, VerifyStatus};
 use crate::{integrity, library, state::AppState, util};
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Serialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum BindResult {
+    Bound,
+    Preview {
+        paths: Vec<String>,
+        regrouped: bool,
+    },
+    Choose {
+        message: &'static str,
+        paths: Vec<String>,
+    },
+}
+
+/// An explicit choice must still exist on the current branch. A basename is
+/// sufficient only when exactly one bindable file has that name.
+pub fn resolve_binding(
+    files: Vec<RepoFile>,
+    requested: &str,
+    exact: bool,
+) -> Result<RepoFile, BindResult> {
+    let weights: Vec<_> = files.into_iter().filter(|f| is_weight(f.kind)).collect();
+    let qualified = requested.contains('/') || exact;
+    if qualified {
+        if let Some(file) = weights.iter().find(|f| f.path == requested) {
+            return Ok(file.clone());
+        }
+    }
+    let name = requested.rsplit('/').next().unwrap_or(requested);
+    let mut matches: Vec<_> = weights
+        .iter()
+        .filter(|f| f.path.rsplit('/').next() == Some(name))
+        .collect();
+    if !qualified && matches.len() == 1 {
+        return Ok((*matches[0]).clone());
+    }
+    let message = if matches.len() > 1 {
+        "该分支有多个同名权重，请选择完整路径。"
+    } else if !matches.is_empty() {
+        "该路径不存在，已找到其他目录下的同名权重，请核对后选择。"
+    } else {
+        matches.extend(weights.iter());
+        "该分支中找不到输入的文件，请选择对应的远端权重。"
+    };
+    let mut paths: Vec<_> = matches.into_iter().map(|f| f.path.clone()).collect();
+    paths.sort();
+    Err(BindResult::Choose { message, paths })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Origin {
+    /// Tracks a model group whose current remote layout differs from the local one.
+    #[serde(default)]
+    pub group_only: bool,
     pub path: String,
     pub source: Source,
     pub repo_id: String,
@@ -49,6 +102,7 @@ impl Origin {
         }
         let sha = task.sha256.as_deref().and_then(integrity::normalize_sha256);
         Some(Self {
+            group_only: false,
             path: task.save_path.clone(),
             source: task.source,
             repo_id: task.repo_id.clone(),
@@ -217,6 +271,209 @@ pub fn selected_origins(
         .collect()
 }
 
+/// Pair only shards of one local model with shards of one remote model. The
+/// selected remote anchor determines the directory, filename stem and count.
+fn shard_pairs(
+    locals: &[PathBuf],
+    anchor: &RepoFile,
+    manifest: &[RepoFile],
+) -> Result<Vec<RepoFile>, String> {
+    if locals.len() == 1 {
+        return Ok(vec![anchor.clone()]);
+    }
+    let shard = crate::model_updates::shard;
+    let first = locals.first().ok_or("请选择分片")?;
+    let (local_group, first_index, count) =
+        shard(&first.to_string_lossy()).ok_or("本地文件不是模型分片")?;
+    let (remote_group, anchor_index, remote_count) =
+        shard(&anchor.path).ok_or("请选择对应的远端分片")?;
+    if (first_index, count) != (anchor_index, remote_count) {
+        return Err("远端分片序号或总片数与本地不符，请核对所选文件".into());
+    }
+    let mut remote = HashMap::new();
+    for f in manifest.iter().filter(|f| is_weight(f.kind)) {
+        if let Some((group, index, total)) = shard(&f.path) {
+            if group == remote_group && total == count && remote.insert(index, f).is_some() {
+                return Err("远端分片编号重复，无法关联".into());
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    locals
+        .iter()
+        .map(|p| {
+            let (group, index, total) =
+                shard(&p.to_string_lossy()).ok_or("请选择同一组权重分片")?;
+            if group != local_group || total != count || !seen.insert(index) {
+                return Err("请选择同一目录中、同一模型且编号不同的分片".into());
+            }
+            remote
+                .get(&index)
+                .map(|f| (**f).clone())
+                .ok_or_else(|| format!("远端缺少对应的第 {index}/{count} 片，整批未关联"))
+        })
+        .collect()
+}
+
+/// Layout changes have no per-file equivalence. Store each actual local member
+/// under the confirmed group, with no remote hash/size baseline. The update
+/// planner can then stage the complete new group and retire the old members.
+fn bind_changed_layout(
+    state: &AppState,
+    locals: &[PathBuf],
+    source: Source,
+    repo_id: &str,
+    revision: &str,
+    manifest: &[RepoFile],
+    requested: &str,
+    exact: bool,
+    approved: Option<&[String]>,
+) -> Result<Option<BindResult>, String> {
+    use crate::model_updates::shard;
+    let Some((wanted, _, _)) = shard(requested) else {
+        return Ok(None);
+    };
+    let Some((local_key, _, local_count)) = shard(&locals[0].to_string_lossy()) else {
+        return Ok(None);
+    };
+    let mut groups = std::collections::BTreeMap::<String, Vec<(usize, usize, &RepoFile)>>::new();
+    for f in manifest.iter().filter(|f| is_weight(f.kind)) {
+        if let Some((group, index, total)) = shard(&f.path) {
+            if group == wanted
+                || (!exact
+                    && !requested.contains('/')
+                    && group.rsplit('/').next() == Some(wanted.as_str()))
+            {
+                groups.entry(group).or_default().push((index, total, f));
+            }
+        }
+    }
+    if groups.is_empty()
+        || groups
+            .values()
+            .all(|members| members.iter().all(|(_, n, _)| *n == local_count))
+    {
+        return Ok(None);
+    }
+    if groups.len() > 1 {
+        return Ok(Some(BindResult::Choose {
+            message: "多个目录中有相同模型，请选择远端分片组。",
+            paths: groups
+                .values()
+                .filter_map(|g| g.iter().min_by_key(|f| f.0).map(|f| f.2.path.clone()))
+                .collect(),
+        }));
+    }
+    let (group, mut members) = groups.into_iter().next().unwrap();
+    members.sort_by_key(|f| f.0);
+    let remote_count = members[0].1;
+    if remote_count != members.len()
+        || members
+            .iter()
+            .enumerate()
+            .any(|(i, (index, n, _))| *index != i + 1 || *n != remote_count)
+    {
+        return Err("远端分片清单不完整或存在多套片数，请重新核对目录".into());
+    }
+    let mut indices = std::collections::HashSet::new();
+    for p in locals {
+        let (g, i, n) = shard(&p.to_string_lossy()).ok_or("本地分片组不完整")?;
+        if g != local_key || n != local_count || !indices.insert(i) {
+            return Err("本地分片不属于同一套完整模型".into());
+        }
+    }
+    if indices.len() != local_count {
+        return Err(format!(
+            "远端已重新分片；需要一起关联本地全部 {local_count} 片"
+        ));
+    }
+    let resolved: Vec<_> = members.iter().map(|f| f.2.path.clone()).collect();
+    if approved != Some(&resolved[..]) {
+        return Ok(Some(BindResult::Preview {
+            paths: resolved,
+            regrouped: true,
+        }));
+    }
+    let (stem, ext) = group.rsplit_once('.').ok_or("远端分片扩展名无效")?;
+    let mut pairs = Vec::with_capacity(locals.len());
+    for p in locals {
+        let name = p.file_name().and_then(|n| n.to_str()).ok_or("无效文件名")?;
+        let suffix = name
+            .rsplit_once('.')
+            .unwrap()
+            .0
+            .rsplit_once("-of-")
+            .unwrap();
+        let index = suffix.0.rsplit_once('-').unwrap().1;
+        let logical_path = format!("{stem}-{index}-of-{}.{ext}", suffix.1);
+        pairs.push((
+            p.clone(),
+            RepoFile {
+                path: logical_path,
+                name: name.to_owned(),
+                size: 0,
+                kind: members[0].2.kind,
+                sha256: None,
+            },
+        ));
+    }
+    save_associations(state, source, repo_id, revision, &pairs, true)?;
+    Ok(Some(BindResult::Bound))
+}
+
+pub fn bind_files(
+    state: &AppState,
+    roots: &[PathBuf],
+    paths: &[String],
+    source: Source,
+    repo_id: &str,
+    revision: &str,
+    manifest: Vec<RepoFile>,
+    requested: &str,
+    exact: Option<bool>,
+    approved: Option<&[String]>,
+) -> Result<BindResult, String> {
+    let locals = paths
+        .iter()
+        .map(|p| library::resolve_scan_path(Path::new(p), roots))
+        .collect::<Result<Vec<_>, _>>()?;
+    let first = locals.first().ok_or("请选择本地文件")?;
+    let anchor_shard = crate::model_updates::shard(&first.to_string_lossy());
+    if locals.len() > 1 {
+        if let Some(result) = bind_changed_layout(
+            state,
+            &locals,
+            source,
+            repo_id,
+            revision,
+            &manifest,
+            requested,
+            exact.unwrap_or(true),
+            approved,
+        )? {
+            return Ok(result);
+        }
+    }
+    let candidates=manifest.iter().filter(|f| locals.len()==1 || matches!((&anchor_shard,crate::model_updates::shard(&f.path)),(Some((_,i,total)),Some((_,j,count))) if *i==j && *total==count)).cloned().collect();
+    let anchor = match resolve_binding(candidates, requested, exact.unwrap_or(true)) {
+        Ok(file) => file,
+        Err(BindResult::Choose { message, .. }) if exact.is_none() => return Err(message.into()),
+        Err(choice) => return Ok(choice),
+    };
+    let remote = shard_pairs(&locals, &anchor, &manifest)?;
+    let resolved: Vec<_> = remote.iter().map(|f| f.path.clone()).collect();
+    if locals.len() > 1 && approved != Some(&resolved[..]) {
+        return Ok(BindResult::Preview {
+            paths: resolved,
+            regrouped: false,
+        });
+    }
+    let pairs = locals.into_iter().zip(remote).collect::<Vec<_>>();
+    save_associations(state, source, repo_id, revision, &pairs, false)?;
+    Ok(BindResult::Bound)
+}
+
+#[cfg(test)]
 pub fn associate(
     state: &AppState,
     roots: &[PathBuf],
@@ -224,43 +481,137 @@ pub fn associate(
     source: Source,
     repo_id: String,
     revision: String,
-    remote: &crate::models::RepoFile,
+    remote: &RepoFile,
 ) -> Result<(), String> {
-    let path = library::resolve_scan_path(path, roots)?;
-    if !path.is_file()
-        || !is_weight(util::classify_file(&path.to_string_lossy()))
-        || !is_weight(remote.kind)
-    {
-        return Err("请选择本地和远端的模型权重文件".into());
-    }
-    // Compute the content hash outside the queue lock. The digest cache checks
-    // the file identity both before and after reading the open file.
-    let local_sha = state.digests.digest(&path)?;
-    let _guard = state.enqueue_lock.lock().unwrap();
-    if state.model_updates.reserves(&path)
-        || state.tasks_snapshot().iter().any(|t| {
-            (!t.is_terminal() || t.verify_status == VerifyStatus::Pending)
-                && util::task_paths_conflict(&path, Path::new(&t.save_path))
-        })
-    {
-        return Err("文件正被任务使用".into());
-    }
-    let size = path.metadata().map_err(|e| e.to_string())?.len();
-    let sha = remote
-        .sha256
-        .as_deref()
-        .and_then(integrity::normalize_sha256);
-    let matches = sha.as_ref() == Some(&local_sha);
-    let origin = Origin {
-        path: path.to_string_lossy().into_owned(),
+    let local = library::resolve_scan_path(path, roots)?;
+    save_associations(
+        state,
         source,
-        repo_id,
-        revision,
-        remote_path: remote.path.clone(),
-        baseline_sha: sha.filter(|_| matches),
-        baseline_size: matches.then_some(size),
-        local_sha: Some(local_sha),
-        recorded_at: util::now_millis(),
-    };
-    state.origins.replace(&[], vec![origin])
+        &repo_id,
+        &revision,
+        &[(local, remote.clone())],
+        false,
+    )
+}
+
+fn save_associations(
+    state: &AppState,
+    source: Source,
+    repo_id: &str,
+    revision: &str,
+    pairs: &[(PathBuf, RepoFile)],
+    group_only: bool,
+) -> Result<(), String> {
+    let mut origins = Vec::with_capacity(pairs.len());
+    let mut stamps = Vec::with_capacity(pairs.len());
+    for (path, remote) in pairs {
+        if !path.is_file()
+            || !is_weight(util::classify_file(&path.to_string_lossy()))
+            || !is_weight(remote.kind)
+        {
+            return Err(format!("请选择模型权重文件：{}", path.display()));
+        }
+        stamps.push(integrity::FileStamp::at(path)?);
+        let local_sha = state.digests.digest(path)?;
+        let size = path.metadata().map_err(|e| e.to_string())?.len();
+        let sha = remote
+            .sha256
+            .as_deref()
+            .and_then(integrity::normalize_sha256);
+        let matches = sha.as_ref() == Some(&local_sha);
+        origins.push(Origin {
+            group_only,
+            path: path.to_string_lossy().into_owned(),
+            source,
+            repo_id: repo_id.to_owned(),
+            revision: revision.to_owned(),
+            remote_path: remote.path.clone(),
+            baseline_sha: sha.filter(|_| matches),
+            baseline_size: matches.then_some(size),
+            local_sha: Some(local_sha),
+            recorded_at: util::now_millis(),
+        });
+    }
+    let _guard = state.enqueue_lock.lock().unwrap();
+    let tasks = state.tasks_snapshot();
+    for ((path, _), stamp) in pairs.iter().zip(stamps) {
+        if integrity::FileStamp::at(path)? != stamp {
+            return Err(format!("核对期间文件已变化：{}，请重试", path.display()));
+        }
+        if state.model_updates.reserves(path)
+            || tasks.iter().any(|t| {
+                (!t.is_terminal() || t.verify_status == VerifyStatus::Pending)
+                    && util::task_paths_conflict(path, Path::new(&t.save_path))
+            })
+        {
+            return Err(format!("文件正被任务使用：{}", path.display()));
+        }
+    }
+    state.origins.replace(&[], origins)
+}
+
+#[cfg(test)]
+mod binding_tests {
+    use super::*;
+    fn files(paths: &[&str]) -> Vec<RepoFile> {
+        paths
+            .iter()
+            .map(|p| RepoFile {
+                path: p.to_string(),
+                name: p.rsplit('/').next().unwrap().into(),
+                size: 1,
+                kind: util::classify_file(p),
+                sha256: None,
+            })
+            .collect()
+    }
+    fn candidates(result: Result<RepoFile, BindResult>) -> Vec<String> {
+        match result {
+            Err(BindResult::Choose { paths, .. }) => paths,
+            _ => panic!("expected a selection prompt"),
+        }
+    }
+    #[test]
+    fn unique_mtp_basename_resolves_to_full_remote_path() {
+        let path = "MTP/mtp-Qwen3.8-Flash-Next-shared-Q4_K_M.gguf";
+        let f = resolve_binding(
+            files(&[path, "MTP/README.md"]),
+            path.split('/').last().unwrap(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(f.path, path);
+    }
+    #[test]
+    fn ambiguous_root_and_nested_weights_require_explicit_choice() {
+        let paths = ["a.gguf", "MTP/a.gguf", "unrelated.gguf"];
+        assert_eq!(
+            candidates(resolve_binding(files(&paths), "a.gguf", false)),
+            ["MTP/a.gguf", "a.gguf"]
+        );
+        assert_eq!(
+            resolve_binding(files(&paths), "a.gguf", true).unwrap().path,
+            "a.gguf"
+        );
+        assert_eq!(
+            resolve_binding(files(&paths), "MTP/a.gguf", false)
+                .unwrap()
+                .path,
+            "MTP/a.gguf"
+        );
+    }
+    #[test]
+    fn stale_explicit_paths_return_candidates_without_binding_something_else() {
+        let paths = ["new/a.gguf", "other.gguf", "README.md"];
+        for wrong in ["old/a.gguf", "a.gguf"] {
+            assert_eq!(
+                candidates(resolve_binding(files(&paths), wrong, true)),
+                ["new/a.gguf"]
+            );
+        }
+        assert_eq!(
+            candidates(resolve_binding(files(&paths), "renamed.gguf", false)),
+            ["new/a.gguf", "other.gguf"]
+        );
+    }
 }

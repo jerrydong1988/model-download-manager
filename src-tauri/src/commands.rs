@@ -205,11 +205,14 @@ pub async fn bind_library_source(
     repo_id: String,
     revision: String,
     remote_path: String,
-) -> Result<(), String> {
+    exact_path: Option<bool>,
+    shard_paths: Option<Vec<String>>,
+    approved_paths: Option<Vec<String>>,
+) -> Result<crate::library_origins::BindResult, String> {
     let state = state.inner().clone();
     let repo_id = util::sanitize_repo_id(&repo_id)?;
     let revision = util::sanitize_remote_path(&revision)?;
-    let remote_path = util::sanitize_remote_path(&remote_path)?;
+    let remote_path = util::sanitize_remote_path(&remote_path.replace('\\', "/"))?;
     let detail = sources::get_repo_detail(
         &state.current_client(),
         &state.current_settings(),
@@ -218,25 +221,13 @@ pub async fn bind_library_source(
         Some(&revision),
     )
     .await?;
-    let remote = detail
-        .files
-        .into_iter()
-        .find(|f| f.path == remote_path)
-        .ok_or("该分支中找不到所选远端文件")?;
+    let paths=shard_paths.unwrap_or_else(||vec![path.clone()]);
+    if paths.first()!=Some(&path) {return Err("分片列表与所选文件不一致".into());}
     tokio::task::spawn_blocking(move || {
         let roots = library_scan_roots(&state.current_settings());
-        crate::library_origins::associate(
-            &state,
-            &roots,
-            std::path::Path::new(&path),
-            source,
-            repo_id,
-            revision,
-            &remote,
-        )
-    })
-    .await
-    .map_err(|e| e.to_string())?
+        crate::library_origins::bind_files(&state,&roots,&paths,source,&repo_id,&revision,detail.files,&remote_path,exact_path,approved_paths.as_deref())
+    }).await.map_err(|e|e.to_string())?
+
 }
 
 #[tauri::command(rename_all = "camelCase")]

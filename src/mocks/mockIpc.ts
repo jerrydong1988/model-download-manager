@@ -171,6 +171,7 @@ export function createMockBridge(): MockBridge {
   const updateFixture = params.get('update') === '1'
   let modelJobs: ModelUpdate[] = []
   const libraryOrigins = new Map<string, import('../lib/libraryUpdates').Origin>()
+  const fixtureShards = [1, 2, 3].map(i => `UD-IQ4_XS/model-0000${i}-of-00003.gguf`)
 
   const mockUpdateInfo = (): UpdateInfo => ({
     version: MOCK_UPDATE_VERSION,
@@ -423,14 +424,26 @@ export function createMockBridge(): MockBridge {
           for(const f of listed){const path=settings.downloadDir+'/'+id+'/'+f.path;libraryOrigins.set(path,{path,source:'huggingface',repoId:id,revision:'main',remotePath:f.path,baselineSha:'old',baselineSize:1,localSha:'old'})}
         }
         const tracked=[...libraryOrigins.values()].map(origin=>({path:origin.path,rootDir:settings.downloadDir,size:1,busy:false,localSha:'old',origin}))
+        if (params.has('bindSubdir')) {
+          const demo = ['loose.gguf', ...fixtureShards].map(p => settings.downloadDir+'/org/model/'+p)
+          return result([...tracked,...demo.filter(p=>!libraryOrigins.has(p)).map(path=>({path,size:1,rootDir:settings.downloadDir,busy:false,localSha:null,origin:null}))])
+        }
         return result([...tracked,...library.filter(f=>f.kind==='weight' && !libraryOrigins.has(f.path)).map(f=>({path:f.path,size:f.size,rootDir:f.rootDir,busy:false,localSha:null,origin:null}))])
       }
       case 'bind_library_source': {
         const {path,source,revision,repoId,remotePath}=args as {path:string;source:Source;revision:string;repoId:string;remotePath:string}
-        const f=getMockRepoDetail(source,repoId,revision).files.find(f=>f.path===remotePath)
-        if(!f)throw Error('找不到远端文件')
-        libraryOrigins.set(path,{path,source,revision,repoId,remotePath,baselineSha:null,baselineSize:null,localSha:'local'})
-        return result(undefined)
+        const files = getMockRepoDetail(source,repoId,revision).files.filter(f => ['weight','mmproj','imatrix'].includes(f.kind))
+        const paths = params.has('bindSubdir') ? ['MTP/model.gguf', 'other/model.gguf', 'MTP/shared.gguf', ...fixtureShards] : files.map(f => f.path)
+        const requested = remotePath.trim().replace(/\\/g, '/')
+        const qualified = Boolean(args?.exactPath) || requested.includes('/')
+        const matches = paths.filter(p => p.split('/').pop() === requested.split('/').pop())
+        const chosen = qualified ? paths.find(p => p === requested) : matches.length === 1 ? matches[0] : undefined
+        if (!chosen) return result({status:'choose',message:'请选择仓库内的完整路径。',paths:matches.length ? matches : paths})
+        const local = (args?.shardPaths as string[] | undefined) ?? [path]
+        const resolved = local.length > 1 ? local.map(f => chosen.replace(/-\d+-of-\d+(?=\.)/, f.match(/-\d+-of-\d+(?=\.)/)![0])) : [chosen]
+        if (local.length>1 && JSON.stringify(resolved)!==JSON.stringify(args?.approvedPaths)) return result({status:'preview', paths:resolved})
+        local.forEach((f,i)=>libraryOrigins.set(f,{path:f,source,revision,repoId,remotePath:resolved[i],baselineSha:null,baselineSize:null,localSha:'local'}))
+        return result({status:'bound'})
       }
       case 'list_model_updates': return result(clone(modelJobs))
       case 'prepare_model_update': {

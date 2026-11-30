@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { downloadQueue } from '../../src/lib/downloadQueue.ts'
+import { downloadQueue, repositoryUpdateCards } from '../../src/lib/downloadQueue.ts'
 import type { ModelUpdate } from '../../src/lib/modelUpdates.ts'
 import type { DownloadTask } from '../../src/types.ts'
 const job: ModelUpdate = {
@@ -37,4 +37,14 @@ test('pause and errors clear speed; completion uses committed records without du
 test('legacy aggregate progress is distributed once across replacement files', () => {
   const queue = downloadQueue([], [{...job,downloaded:150,files:job.files.map(f=>({...f,downloaded:undefined}))}])
   assert.deepEqual(queue.map(t=>t.downloaded),[100,50])
+})
+
+test('repository cards show only ongoing or actionable updates for the selected source, repo and ref', () => {
+  const phases: ModelUpdate['phase'][] = ['queued', 'downloading', 'verifying', 'applying', 'cleaning', 'paused', 'blocked', 'failed']
+  const current = phases.map(phase => ({ ...job, phase }))
+  const jobs: ModelUpdate[] = [...current, { ...job, phase: 'planned' }, { ...job, phase: 'cancelled' },
+    { ...job, phase: 'completed' }, { ...job, source: 'modelscope' }, { ...job, revision: 'release' },
+    { ...job, repoId: 'another/model' }]
+  assert.deepEqual(repositoryUpdateCards(jobs, job), current)
+  assert.deepEqual(repositoryUpdateCards(jobs, { ...job, repoId: 'new/model' }), [])
 })

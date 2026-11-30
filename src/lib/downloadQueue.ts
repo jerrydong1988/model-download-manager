@@ -4,6 +4,15 @@ import type { ModelUpdate } from './modelUpdates'
 export type QueueTask = DownloadTask & { modelUpdate?: { id: string; phase: ModelUpdate['phase']; label: string } }
 const pathKey = (path: string) => path.replace(/\\/g, '/').toLowerCase()
 
+export type RepositoryUpdateScope = Pick<ModelUpdate, 'source' | 'repoId' | 'revision'>
+
+export function repositoryUpdateCards(updates: ModelUpdate[], scope: RepositoryUpdateScope): ModelUpdate[] {
+  return updates.filter(job =>
+    job.source === scope.source && job.repoId === scope.repoId && job.revision === scope.revision &&
+    job.phase !== 'completed' && job.phase !== 'cancelled' && job.phase !== 'planned',
+  )
+}
+
 /** Project replacement files into the queue without changing their disk ownership. */
 export function downloadQueue(tasks: DownloadTask[], updates: ModelUpdate[]): QueueTask[] {
   const visible = updates.filter(job => job.phase !== 'planned' && job.phase !== 'completed')

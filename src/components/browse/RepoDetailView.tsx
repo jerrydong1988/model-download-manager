@@ -467,7 +467,7 @@ export function RepoDetailView({
   return (
     <div className="repo-detail flex h-full min-h-0 flex-col overflow-y-auto">
       {updatePaths && detail && <ModelUpdateDialog repo={detail} saveDir={saveDir} paths={updatePaths} matches={local.matches} onClose={() => setUpdatePaths(null)} />}
-      <div className="px-6"><ModelUpdatePanel /></div>
+      <ModelUpdatePanel source={repo.source} repoId={repo.id} revision={revision} />
       <div className="shrink-0 border-b border-line bg-surface">
         <div className="workspace-inset py-3">
           <div className="mb-2 flex items-center justify-between gap-3">

@@ -42,12 +42,14 @@ fn hex_encode(bytes: &[u8]) -> String {
 /// 流式计算文件 sha256，避免把大文件读进内存。
 pub fn sha256_file(path: &Path) -> Result<String, String> {
     let file = File::open(path).map_err(|error| format!("无法读取文件以校验：{error}"))?;
-    hash_reader(file)
+    hash_reader(file, |_| {})
 }
 
-fn hash_reader(mut file: impl Read) -> Result<String, String> {
+fn hash_reader(mut file: impl Read, mut progress: impl FnMut(u64)) -> Result<String, String> {
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 1024 * 1024];
+    let mut bytes = 0;
+    let mut last = std::time::Instant::now();
     loop {
         let read = file
             .read(&mut buffer)
@@ -56,6 +58,11 @@ fn hash_reader(mut file: impl Read) -> Result<String, String> {
             break;
         }
         hasher.update(&buffer[..read]);
+        bytes += read as u64;
+        if last.elapsed() >= std::time::Duration::from_millis(250) {
+            progress(bytes);
+            last = std::time::Instant::now();
+        }
     }
     Ok(hex_encode(&hasher.finalize()))
 }
@@ -177,6 +184,14 @@ impl DigestCache {
     }
 
     pub fn digest(&self, path: &Path) -> Result<String, String> {
+        self.digest_with_progress(path, |_| {})
+    }
+
+    pub fn digest_with_progress(
+        &self,
+        path: &Path,
+        progress: impl FnMut(u64),
+    ) -> Result<String, String> {
         // 下载完成和浏览镜像可能同时校验同一个大文件。等待读取槽后再次查缓存。
         let _reader = self.reader.lock().unwrap_or_else(|e| e.into_inner());
         let file = File::open(path).map_err(|e| format!("无法读取文件以校验：{e}"))?;
@@ -186,7 +201,7 @@ impl DigestCache {
         if let Some(digest) = self.cached(&key, &before) {
             return Ok(digest);
         }
-        let digest = hash_reader(&file)?;
+        let digest = hash_reader(&file, progress)?;
         let after = File::open(path).map_err(|e| e.to_string())?;
         if FileStamp::read(&after).as_ref() != Some(&before) {
             return Err("校验期间文件发生变化，请刷新后重试".into());

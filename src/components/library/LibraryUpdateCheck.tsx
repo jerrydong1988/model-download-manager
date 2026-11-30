@@ -15,6 +15,7 @@ import { modelUpdateAction, type ModelUpdate } from '../../lib/modelUpdates'
 import { useAppStore } from '../../store/appStore'
 import { Button } from '../ui/Button'
 import { ConfirmDialog } from '../ui/ConfirmDialog'
+import { BulkBindDialog } from './BulkBindDialog'
 import { bindingGroups, suggestedRemotePath, type BindResult } from '../../lib/bindPath'
 
 const canUpdate = (row: CheckRow) => ['update', 'repair', 'different', 'incomplete'].includes(row.status)
@@ -234,6 +235,7 @@ export function LibraryUpdateCheck({
   const [error, setError] = useState('')
   const [plans, setPlans] = useState<ModelUpdate[]>([])
   const [binding, setBinding] = useState<InventoryFile[] | null>(null)
+  const [bulk,setBulk]=useState(false)
   const unknownGroups = useMemo(() => bindingGroups(unknown), [unknown])
   const [repeat, setRepeat] = useState(0)
   const [limits, setLimits] = useState<Record<string, number>>({})
@@ -301,8 +303,8 @@ export function LibraryUpdateCheck({
     [],
   )
   useEffect(() => {
-    onActivity(checking || busy || Boolean(binding) || plans.length > 0)
-  }, [checking, busy, binding, plans.length, onActivity])
+    onActivity(checking || busy || bulk || Boolean(binding) || plans.length > 0)
+  }, [checking, busy, bulk, binding, plans.length, onActivity])
   if (!request) return null
   const displayed = groups.map((g) => alternates[g.id] ?? g)
   const rows = displayed.flatMap((g) => g.rows)
@@ -531,6 +533,7 @@ export function LibraryUpdateCheck({
         {unknown.length > 0 && (
           <details>
             <summary className="cursor-pointer text-secondary">来源未知 · {unknown.length} 个文件</summary>
+            <Button size="sm" variant="secondary" disabled={controlsBusy} onClick={()=>setBulk(true)}>批量关联来源</Button>
             {unknownGroups.slice(0, limits.unknown ?? 50).map((group) => {
               const rows = group.map((f) => (
                 <div key={f.path} className="flex items-center gap-2 text-meta">
@@ -581,6 +584,7 @@ export function LibraryUpdateCheck({
           </details>
         )}
       </div>
+      {bulk&&<BulkBindDialog files={unknown} onClose={rescan=>{setBulk(false);if(rescan)setRepeat(n=>n+1)}} onManual={f=>{setBulk(false);setBinding(f)}}/>}
       {binding && (
         <BindSource
           files={binding}

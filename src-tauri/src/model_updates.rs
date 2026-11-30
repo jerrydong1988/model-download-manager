@@ -1460,6 +1460,81 @@ mod tests {
     }
 
     #[test]
+    fn bulk_review_checks_hash_before_saving_and_isolates_failed_groups() {
+        use crate::library_origins::{bind_reviewed, BulkFile, BulkGroup};
+        let f = Fixture::new();
+        let roots = [f.root.join("models")];
+        let names = [
+            "m-00001-of-00002.gguf",
+            "m-00002-of-00002.gguf",
+            "other.gguf",
+        ];
+        for name in names {
+            f.put(name, b"same");
+        }
+        f.put(names[1], b"diff");
+        let entries: Vec<_> = names.iter().map(|n| (*n, b"same".as_slice())).collect();
+        let group = |names: &[&str], allow_difference| BulkGroup {
+            files: names
+                .iter()
+                .map(|name| BulkFile {
+                    allow_difference: allow_difference && *name == "m-00002-of-00002.gguf",
+                    local_sha: None,
+                    path: f.target(name).to_string_lossy().into_owned(),
+                    remote_path: name.to_string(),
+                    remote_size: 4,
+                    local_size: 4,
+                    remote_sha: Some(hash(b"same")),
+                })
+                .collect(),
+        };
+        let result = bind_reviewed(
+            &f.state,
+            &roots,
+            f.repo(&entries),
+            vec![group(&names[..2], false), group(&names[2..], false)],
+            |_, _| {},
+        );
+        assert!(result[0].error.is_some());
+        assert!(result[1].error.is_none());
+        assert_eq!(f.state.origins.snapshot().unwrap().len(), 1);
+        let result = bind_reviewed(
+            &f.state,
+            &roots,
+            f.repo(&entries),
+            vec![group(&names[..2], true)],
+            |_, _| {},
+        );
+        assert!(result[0].error.is_none());
+        let origins = f.state.origins.snapshot().unwrap();
+        assert_eq!(origins.len(), 3);
+        let difference = origins
+            .values()
+            .find(|o| o.remote_path == names[1])
+            .unwrap();
+        assert_eq!(difference.baseline_sha, None);
+        assert_eq!(difference.local_sha, Some(hash(b"diff")));
+        let replay = bind_reviewed(
+            &f.state,
+            &roots,
+            f.repo(&entries),
+            vec![group(&names[..2], true)],
+            |_, _| {},
+        );
+        assert!(replay[0].error.is_some());
+        assert_eq!(f.state.origins.snapshot().unwrap(), origins);
+        let changed = f.repo(&[("other.gguf", b"move")]);
+        let refused = bind_reviewed(
+            &f.state,
+            &roots,
+            changed,
+            vec![group(&names[2..], true)],
+            |_, _| {},
+        );
+        assert!(refused[0].error.as_deref().unwrap().contains("清单已改变"));
+    }
+
+    #[test]
     fn manually_bound_custom_filename_replaces_the_registered_path() {
         let f = Fixture::new();
         let root = f.root.join("models");

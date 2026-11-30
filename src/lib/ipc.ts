@@ -6,7 +6,8 @@
  * 页面与 store 不得直接 import @tauri-apps/api。
  */
 
-import { invoke } from '@tauri-apps/api/core'
+import { Channel, invoke } from '@tauri-apps/api/core'
+import type { BindProgress, BindReport, ReviewGroup } from './bulkOrigins'
 import { listen } from '@tauri-apps/api/event'
 import type {
   AppEventHandlers,
@@ -84,6 +85,13 @@ export async function invokeCmd<Result>(
 
 export function getSnapshot(): Promise<AppSnapshot> {
   return invokeCmd<AppSnapshot>('get_snapshot')
+}
+
+export function bindReviewedOrigins(source:Source,repoId:string,groups:ReviewGroup[],onProgress:(p:BindProgress)=>void):Promise<BindReport[]> {
+  if (mockBridge) return invokeCmd('bind_reviewed_origins',{source,repoId,groups})
+  const progress=new Channel<BindProgress>()
+  progress.onmessage=onProgress
+  return invokeCmd('bind_reviewed_origins',{source,repoId,groups,progress})
 }
 
 export function searchRepos(args: SearchReposArgs): Promise<RepoSearchPage> {

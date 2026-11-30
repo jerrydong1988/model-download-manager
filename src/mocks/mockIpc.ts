@@ -415,6 +415,13 @@ export function createMockBridge(): MockBridge {
 
       case 'get_repo_detail': {
         const { source, repoId, revision } = args as unknown as GetRepoDetailArgs
+        if (params.has('bulkOrigins') && ['org/demo','org/solo'].includes(repoId)) {
+          if(repoId==='org/solo' && source==='modelscope')throw Error('HTTP 404')
+          const files=(repoId==='org/demo'?['a.gguf','MTP/mmproj.gguf','older.gguf']:['solo.gguf']).map(path=>({
+            path,name:path.split('/').pop(),kind:'weight',size:4,sha256:'a'.repeat(64),
+          }))
+          return result({...getMockRepoDetail('huggingface','Qwen/Qwen2.5-7B-Instruct','main'),source,id:repoId,revision,files})
+        }
         return result(clone(getMockRepoDetail(source, repoId, revision)))
       }
 
@@ -424,6 +431,10 @@ export function createMockBridge(): MockBridge {
           for(const f of listed){const path=settings.downloadDir+'/'+id+'/'+f.path;libraryOrigins.set(path,{path,source:'huggingface',repoId:id,revision:'main',remotePath:f.path,baselineSha:'old',baselineSize:1,localSha:'old'})}
         }
         const tracked=[...libraryOrigins.values()].map(origin=>({path:origin.path,rootDir:settings.downloadDir,size:1,busy:false,localSha:'old',origin}))
+        if(params.has('bulkOrigins')) {
+          const paths=['org/demo/a.gguf','org/demo/MTP/mmproj.gguf','org/demo/older.gguf','org/solo/solo.gguf'].map(p=>settings.downloadDir+'/'+p)
+          return result([...tracked,...paths.filter(path=>!libraryOrigins.has(path)).map(path=>({path,rootDir:settings.downloadDir,busy:false,localSha:null,origin:null,size:path.endsWith('older.gguf')?3:4}))])
+        }
         if (params.has('bindSubdir')) {
           const demo = ['loose.gguf', ...fixtureShards].map(p => settings.downloadDir+'/Qwen/Qwen2.5-7B-Instruct/'+p)
           return result([...tracked,...demo.filter(p=>!libraryOrigins.has(p)).map(path=>({path,size:1,rootDir:settings.downloadDir,busy:false,localSha:null,origin:null}))])
@@ -451,6 +462,13 @@ export function createMockBridge(): MockBridge {
         if (local.length>1 && JSON.stringify(resolved)!==JSON.stringify(args?.approvedPaths)) return result({status:'preview', paths:resolved})
         local.forEach((f,i)=>libraryOrigins.set(f,{path:f,source,revision,repoId,remotePath:resolved[i],baselineSha:null,baselineSize:null,localSha:'local'}))
         return result({status:'bound'})
+      }
+      case 'bind_reviewed_origins': {
+        const {source,repoId,groups}=args as {source:Source;repoId:string;groups:import('../lib/bulkOrigins').ReviewGroup[]}
+        return result(groups.map(g=>{
+          for(const f of g.files)libraryOrigins.set(f.path,{path:f.path,source,repoId,revision:source==='huggingface'?'main':'master',remotePath:f.remotePath,baselineSha:f.remoteSha,baselineSize:f.remoteSize,localSha:f.remoteSha})
+          return {paths:g.files.map(f=>f.path),error:null}
+        }))
       }
       case 'list_model_updates': return result(clone(modelJobs))
       case 'prepare_model_update': {

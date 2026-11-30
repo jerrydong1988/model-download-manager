@@ -197,6 +197,20 @@ pub async fn library_update_inventory(
         .map_err(|e| e.to_string())?
 }
 
+#[tauri::command(rename_all="camelCase")]
+pub async fn bind_reviewed_origins(state:tauri::State<'_,Arc<AppState>>,source:Source,repo_id:String,
+    groups:Vec<crate::library_origins::BulkGroup>,progress:tauri::ipc::Channel<serde_json::Value>)
+    ->Result<Vec<crate::library_origins::BulkResult>,String>{
+    let state=state.inner().clone();
+    let repo=sources::get_repo_detail(&state.current_client(),&state.current_settings(),source,&util::sanitize_repo_id(&repo_id)?,Some(source.default_revision())).await?;
+    tokio::task::spawn_blocking(move||{
+        let roots=library_scan_roots(&state.current_settings());
+        crate::library_origins::bind_reviewed(&state,&roots,repo,groups,|path,bytes|{
+            let _=progress.send(serde_json::json!({"path":path,"bytes":bytes}));
+        })
+    }).await.map_err(|e|e.to_string())
+}
+
 #[tauri::command(rename_all = "camelCase")]
 pub async fn bind_library_source(
     state: tauri::State<'_, Arc<AppState>>,

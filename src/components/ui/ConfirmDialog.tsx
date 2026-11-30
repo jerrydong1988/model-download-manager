@@ -12,6 +12,8 @@ export interface ConfirmDialogProps {
   cancelLabel?: string
   tone?: 'danger' | 'primary'
   busy?: boolean
+  wide?: boolean
+  confirmDisabled?: boolean
   onConfirm: () => void
   onClose: () => void
 }
@@ -26,6 +28,8 @@ export function ConfirmDialog({
   cancelLabel = '取消',
   tone = 'danger',
   busy = false,
+  wide = false,
+  confirmDisabled = false,
   onConfirm,
   onClose,
 }: ConfirmDialogProps) {
@@ -78,7 +82,7 @@ export function ConfirmDialog({
         aria-modal="true"
         aria-labelledby="confirm-dialog-title"
         onKeyDown={handleTabTrap}
-        className="w-full max-w-md rounded-overlay border border-line bg-surface shadow-overlay animate-slide-up"
+        className={`w-full ${wide ? 'max-w-3xl' : 'max-w-md'} rounded-overlay border border-line bg-surface shadow-overlay animate-slide-up`}
       >
         <div className="flex items-start gap-3 p-5 pb-3">
           <div
@@ -123,6 +127,7 @@ export function ConfirmDialog({
             size="sm"
             onClick={onConfirm}
             loading={busy}
+            disabled={busy || confirmDisabled}
           >
             {confirmLabel}
           </Button>

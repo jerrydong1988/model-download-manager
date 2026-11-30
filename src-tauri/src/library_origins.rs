@@ -502,6 +502,30 @@ fn save_associations(
     pairs: &[(PathBuf, RepoFile)],
     group_only: bool,
 ) -> Result<(), String> {
+    save_checked(
+        state,
+        source,
+        repo_id,
+        revision,
+        pairs,
+        group_only,
+        None,
+        &|_, _| {},
+    )
+}
+
+// Bulk review is limited to unknown files. Permission to track divergent content
+// must be explicit, including when a same-size file first fails hash verification.
+fn save_checked(
+    state: &AppState,
+    source: Source,
+    repo_id: &str,
+    revision: &str,
+    pairs: &[(PathBuf, RepoFile)],
+    group_only: bool,
+    bulk_allow_difference: Option<bool>,
+    progress: &dyn Fn(&Path, u64),
+) -> Result<(), String> {
     let mut origins = Vec::with_capacity(pairs.len());
     let mut stamps = Vec::with_capacity(pairs.len());
     for (path, remote) in pairs {
@@ -512,13 +536,23 @@ fn save_associations(
             return Err(format!("请选择模型权重文件：{}", path.display()));
         }
         stamps.push(integrity::FileStamp::at(path)?);
-        let local_sha = state.digests.digest(path)?;
+        progress(path, 0);
+        let local_sha = state
+            .digests
+            .digest_with_progress(path, |n| progress(path, n))?;
         let size = path.metadata().map_err(|e| e.to_string())?.len();
         let sha = remote
             .sha256
             .as_deref()
             .and_then(integrity::normalize_sha256);
         let matches = sha.as_ref() == Some(&local_sha);
+        progress(path, size);
+        if bulk_allow_difference == Some(false) && (!matches || remote.size != size) {
+            return Err(format!(
+                "{}：内容与远端不同或缺少可靠摘要。请重新预览并手动选择。",
+                path.display()
+            ));
+        }
         origins.push(Origin {
             group_only,
             path: path.to_string_lossy().into_owned(),
@@ -547,7 +581,101 @@ fn save_associations(
             return Err(format!("文件正被任务使用：{}", path.display()));
         }
     }
-    state.origins.replace(&[], origins)
+    if bulk_allow_difference.is_some() {
+        state.origins.record_tasks(&tasks)?;
+        state.origins.access(|entries| {
+            if origins.iter().any(|o| entries.contains_key(&key(&o.path))) {
+                return Err("文件已有关联，请重新预览".into());
+            }
+            for o in origins {
+                entries.insert(key(&o.path), o);
+            }
+            Ok(((), true))
+        })
+    } else {
+        state.origins.replace(&[], origins)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BulkFile {
+    pub path: String,
+    pub remote_path: String,
+    pub remote_size: u64,
+    pub remote_sha: Option<String>,
+    pub local_size: u64,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BulkGroup {
+    pub files: Vec<BulkFile>,
+    pub allow_difference: bool,
+}
+#[derive(Serialize)]
+pub struct BulkResult {
+    pub paths: Vec<String>,
+    pub error: Option<String>,
+}
+
+pub fn bind_reviewed(
+    state: &AppState,
+    roots: &[PathBuf],
+    repo: crate::models::RepoDetail,
+    groups: Vec<BulkGroup>,
+    progress: impl Fn(&Path, u64),
+) -> Vec<BulkResult> {
+    let manifest: HashMap<_, _> = repo.files.iter().map(|f| (f.path.as_str(), f)).collect();
+    groups
+        .into_iter()
+        .map(|g| {
+            let paths = g.files.iter().map(|f| f.path.clone()).collect();
+            let checked = (|| {
+                if g.files.is_empty() {
+                    return Err("请选择权重".into());
+                }
+                let mut pairs = Vec::new();
+                for f in &g.files {
+                    let path = library::resolve_scan_path(Path::new(&f.path), roots)?;
+                    if path.metadata().map_err(|e| e.to_string())?.len() != f.local_size {
+                        return Err("本地文件大小已改变，请重新预览".into());
+                    }
+                    let remote = *manifest
+                        .get(f.remote_path.as_str())
+                        .ok_or("远端文件已移走，请重新预览")?;
+                    if remote.size != f.remote_size || remote.sha256 != f.remote_sha {
+                        return Err("远端清单已改变，请重新预览".into());
+                    }
+                    pairs.push((path, remote.clone()));
+                }
+                if pairs.len() > 1 {
+                    let locals: Vec<_> = pairs.iter().map(|(p, _)| p.clone()).collect();
+                    let resolved = shard_pairs(&locals, &pairs[0].1, &repo.files)?;
+                    if !resolved
+                        .iter()
+                        .zip(&pairs)
+                        .all(|(r, (_, f))| r.path == f.path)
+                    {
+                        return Err("分片对应关系不一致".into());
+                    }
+                }
+                save_checked(
+                    state,
+                    repo.source,
+                    &repo.id,
+                    &repo.revision,
+                    &pairs,
+                    false,
+                    Some(g.allow_difference),
+                    &progress,
+                )
+            })();
+            BulkResult {
+                paths,
+                error: checked.err(),
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]

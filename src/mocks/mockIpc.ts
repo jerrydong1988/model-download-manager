@@ -425,7 +425,7 @@ export function createMockBridge(): MockBridge {
         }
         const tracked=[...libraryOrigins.values()].map(origin=>({path:origin.path,rootDir:settings.downloadDir,size:1,busy:false,localSha:'old',origin}))
         if (params.has('bindSubdir')) {
-          const demo = ['loose.gguf', ...fixtureShards].map(p => settings.downloadDir+'/org/model/'+p)
+          const demo = ['loose.gguf', ...fixtureShards].map(p => settings.downloadDir+'/Qwen/Qwen2.5-7B-Instruct/'+p)
           return result([...tracked,...demo.filter(p=>!libraryOrigins.has(p)).map(path=>({path,size:1,rootDir:settings.downloadDir,busy:false,localSha:null,origin:null}))])
         }
         return result([...tracked,...library.filter(f=>f.kind==='weight' && !libraryOrigins.has(f.path)).map(f=>({path:f.path,size:f.size,rootDir:f.rootDir,busy:false,localSha:null,origin:null}))])
@@ -437,6 +437,13 @@ export function createMockBridge(): MockBridge {
         const requested = remotePath.trim().replace(/\\/g, '/')
         const qualified = Boolean(args?.exactPath) || requested.includes('/')
         const matches = paths.filter(p => p.split('/').pop() === requested.split('/').pop())
+        const requestedLocals = args?.shardPaths as string[] | undefined
+        if (params.has('regroup') && requestedLocals?.length === 3 && requested.includes('of-00003.gguf')) {
+          const updated=[1,2,3,4].map(i=>`UD-IQ4_XS/model-0000${i}-of-00004.gguf`)
+          if(JSON.stringify(updated)!==JSON.stringify(args?.approvedPaths))return result({status:'preview',paths:updated,regrouped:true})
+          requestedLocals.forEach((f,i)=>libraryOrigins.set(f,{path:f,source,revision,repoId,remotePath:fixtureShards[i],baselineSha:null,baselineSize:null,localSha:'local'}))
+          return result({status:'bound'})
+        }
         const chosen = qualified ? paths.find(p => p === requested) : matches.length === 1 ? matches[0] : undefined
         if (!chosen) return result({status:'choose',message:'请选择仓库内的完整路径。',paths:matches.length ? matches : paths})
         const local = (args?.shardPaths as string[] | undefined) ?? [path]

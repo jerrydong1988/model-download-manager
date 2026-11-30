@@ -13,6 +13,7 @@ pub enum BindResult {
     Bound,
     Preview {
         paths: Vec<String>,
+        regrouped: bool,
     },
     Choose {
         message: &'static str,
@@ -58,6 +59,9 @@ pub fn resolve_binding(
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Origin {
+    /// Tracks a model group whose current remote layout differs from the local one.
+    #[serde(default)]
+    pub group_only: bool,
     pub path: String,
     pub source: Source,
     pub repo_id: String,
@@ -98,6 +102,7 @@ impl Origin {
         }
         let sha = task.sha256.as_deref().and_then(integrity::normalize_sha256);
         Some(Self {
+            group_only: false,
             path: task.save_path.clone(),
             source: task.source,
             repo_id: task.repo_id.clone(),
@@ -310,6 +315,112 @@ fn shard_pairs(
         .collect()
 }
 
+/// Layout changes have no per-file equivalence. Store each actual local member
+/// under the confirmed group, with no remote hash/size baseline. The update
+/// planner can then stage the complete new group and retire the old members.
+fn bind_changed_layout(
+    state: &AppState,
+    locals: &[PathBuf],
+    source: Source,
+    repo_id: &str,
+    revision: &str,
+    manifest: &[RepoFile],
+    requested: &str,
+    exact: bool,
+    approved: Option<&[String]>,
+) -> Result<Option<BindResult>, String> {
+    use crate::model_updates::shard;
+    let Some((wanted, _, _)) = shard(requested) else {
+        return Ok(None);
+    };
+    let Some((local_key, _, local_count)) = shard(&locals[0].to_string_lossy()) else {
+        return Ok(None);
+    };
+    let mut groups = std::collections::BTreeMap::<String, Vec<(usize, usize, &RepoFile)>>::new();
+    for f in manifest.iter().filter(|f| is_weight(f.kind)) {
+        if let Some((group, index, total)) = shard(&f.path) {
+            if group == wanted
+                || (!exact
+                    && !requested.contains('/')
+                    && group.rsplit('/').next() == Some(wanted.as_str()))
+            {
+                groups.entry(group).or_default().push((index, total, f));
+            }
+        }
+    }
+    if groups.is_empty()
+        || groups
+            .values()
+            .all(|members| members.iter().all(|(_, n, _)| *n == local_count))
+    {
+        return Ok(None);
+    }
+    if groups.len() > 1 {
+        return Ok(Some(BindResult::Choose {
+            message: "多个目录中有相同模型，请选择远端分片组。",
+            paths: groups
+                .values()
+                .filter_map(|g| g.iter().min_by_key(|f| f.0).map(|f| f.2.path.clone()))
+                .collect(),
+        }));
+    }
+    let (group, mut members) = groups.into_iter().next().unwrap();
+    members.sort_by_key(|f| f.0);
+    let remote_count = members[0].1;
+    if remote_count != members.len()
+        || members
+            .iter()
+            .enumerate()
+            .any(|(i, (index, n, _))| *index != i + 1 || *n != remote_count)
+    {
+        return Err("远端分片清单不完整或存在多套片数，请重新核对目录".into());
+    }
+    let mut indices = std::collections::HashSet::new();
+    for p in locals {
+        let (g, i, n) = shard(&p.to_string_lossy()).ok_or("本地分片组不完整")?;
+        if g != local_key || n != local_count || !indices.insert(i) {
+            return Err("本地分片不属于同一套完整模型".into());
+        }
+    }
+    if indices.len() != local_count {
+        return Err(format!(
+            "远端已重新分片；需要一起关联本地全部 {local_count} 片"
+        ));
+    }
+    let resolved: Vec<_> = members.iter().map(|f| f.2.path.clone()).collect();
+    if approved != Some(&resolved[..]) {
+        return Ok(Some(BindResult::Preview {
+            paths: resolved,
+            regrouped: true,
+        }));
+    }
+    let (stem, ext) = group.rsplit_once('.').ok_or("远端分片扩展名无效")?;
+    let mut pairs = Vec::with_capacity(locals.len());
+    for p in locals {
+        let name = p.file_name().and_then(|n| n.to_str()).ok_or("无效文件名")?;
+        let suffix = name
+            .rsplit_once('.')
+            .unwrap()
+            .0
+            .rsplit_once("-of-")
+            .unwrap();
+        let index = suffix.0.rsplit_once('-').unwrap().1;
+        let logical_path = format!("{stem}-{index}-of-{}.{ext}", suffix.1);
+        pairs.push((
+            p.clone(),
+            RepoFile {
+                path: logical_path,
+                name: name.to_owned(),
+                size: 0,
+                kind: members[0].2.kind,
+                sha256: None,
+            },
+        ));
+    }
+    save_associations(state, source, repo_id, revision, &pairs, true)?;
+    Ok(Some(BindResult::Bound))
+}
+
 pub fn bind_files(
     state: &AppState,
     roots: &[PathBuf],
@@ -328,6 +439,21 @@ pub fn bind_files(
         .collect::<Result<Vec<_>, _>>()?;
     let first = locals.first().ok_or("请选择本地文件")?;
     let anchor_shard = crate::model_updates::shard(&first.to_string_lossy());
+    if locals.len() > 1 {
+        if let Some(result) = bind_changed_layout(
+            state,
+            &locals,
+            source,
+            repo_id,
+            revision,
+            &manifest,
+            requested,
+            exact.unwrap_or(true),
+            approved,
+        )? {
+            return Ok(result);
+        }
+    }
     let candidates=manifest.iter().filter(|f| locals.len()==1 || matches!((&anchor_shard,crate::model_updates::shard(&f.path)),(Some((_,i,total)),Some((_,j,count))) if *i==j && *total==count)).cloned().collect();
     let anchor = match resolve_binding(candidates, requested, exact.unwrap_or(true)) {
         Ok(file) => file,
@@ -337,10 +463,13 @@ pub fn bind_files(
     let remote = shard_pairs(&locals, &anchor, &manifest)?;
     let resolved: Vec<_> = remote.iter().map(|f| f.path.clone()).collect();
     if locals.len() > 1 && approved != Some(&resolved[..]) {
-        return Ok(BindResult::Preview { paths: resolved });
+        return Ok(BindResult::Preview {
+            paths: resolved,
+            regrouped: false,
+        });
     }
     let pairs = locals.into_iter().zip(remote).collect::<Vec<_>>();
-    save_associations(state, source, repo_id, revision, &pairs)?;
+    save_associations(state, source, repo_id, revision, &pairs, false)?;
     Ok(BindResult::Bound)
 }
 
@@ -361,6 +490,7 @@ pub fn associate(
         &repo_id,
         &revision,
         &[(local, remote.clone())],
+        false,
     )
 }
 
@@ -370,6 +500,7 @@ fn save_associations(
     repo_id: &str,
     revision: &str,
     pairs: &[(PathBuf, RepoFile)],
+    group_only: bool,
 ) -> Result<(), String> {
     let mut origins = Vec::with_capacity(pairs.len());
     let mut stamps = Vec::with_capacity(pairs.len());
@@ -389,6 +520,7 @@ fn save_associations(
             .and_then(integrity::normalize_sha256);
         let matches = sha.as_ref() == Some(&local_sha);
         origins.push(Origin {
+            group_only,
             path: path.to_string_lossy().into_owned(),
             source,
             repo_id: repo_id.to_owned(),

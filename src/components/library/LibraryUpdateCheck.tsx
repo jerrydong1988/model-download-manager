@@ -37,6 +37,7 @@ function BindSource({
   const [choice, setChoice] = useState('')
   const [options, setOptions] = useState<string[]>([])
   const [preview, setPreview] = useState<string[]>([])
+  const [regrouped, setRegrouped] = useState(false)
   const remote = editedPath ?? suggestedRemotePath(file.path, file.rootDir, repo)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -44,6 +45,7 @@ function BindSource({
     setChoice('')
     setOptions([])
     setPreview([])
+    setRegrouped(false)
     setError('')
   }
   const submit = async () => {
@@ -74,6 +76,7 @@ function BindSource({
       if (result.status === 'preview') {
         setOptions([])
         setPreview(result.paths)
+        setRegrouped(Boolean(result.regrouped))
         return
       }
       saved()
@@ -174,11 +177,32 @@ function BindSource({
         )}
         {preview.length > 0 && (
           <div className="max-h-48 overflow-y-auto text-meta" aria-label="分片对应关系">
-            {preview.map((path, index) => (
-              <p className="my-2 break-all" key={path}>
-                {files[index].path.split(/[\\/]/).pop()} → {path}
-              </p>
-            ))}
+            {regrouped ? (
+              <>
+                <p>
+                  本地 {files.length} 片 → 远端 {preview.length}{' '}
+                  片。关联后可检查整组更新；下载替换由你另行确认。
+                </p>
+                <p className="mt-2 font-medium">本地分片</p>
+                {files.map((f) => (
+                  <p className="break-all" key={f.path}>
+                    {f.path.split(/[\\/]/).pop()}
+                  </p>
+                ))}
+                <p className="mt-2 font-medium">当前远端分片</p>
+                {preview.map((path) => (
+                  <p className="break-all" key={path}>
+                    {path}
+                  </p>
+                ))}
+              </>
+            ) : (
+              preview.map((path, index) => (
+                <p className="my-2 break-all" key={path}>
+                  {files[index].path.split(/[\\/]/).pop()} → {path}
+                </p>
+              ))
+            )}
           </div>
         )}
         {busy && batch && preview.length > 0 && <p role="status">正在核对本地分片…</p>}

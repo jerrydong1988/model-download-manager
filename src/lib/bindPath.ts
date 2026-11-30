@@ -13,7 +13,7 @@ export function suggestedRemotePath(localPath: string, rootDir: string, repoId: 
 export type BindResult =
   | { status: 'bound' }
   | { status: 'choose'; message: string; paths: string[] }
-  | { status: 'preview'; paths: string[] }
+  | { status: 'preview'; paths: string[]; regrouped?: boolean }
 
 export function bindingGroups(files: InventoryFile[]): InventoryFile[][] {
   const groups = new Map<string, InventoryFile[]>()

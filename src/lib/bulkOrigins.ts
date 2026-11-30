@@ -21,6 +21,8 @@ export interface BulkRow {
   reason: string
 }
 export interface ReviewFile {
+  allowDifference: boolean
+  localSha: string | null
   path: string
   remotePath: string
   remoteSize: number
@@ -29,7 +31,6 @@ export interface ReviewFile {
 }
 export interface ReviewGroup {
   files: ReviewFile[]
-  allowDifference: boolean
 }
 export interface BindReport {
   paths: string[]
@@ -78,7 +79,7 @@ export async function probeOrigins(
           return { files: detail.files.filter((f) => ['weight', 'imatrix', 'mmproj'].includes(f.kind)) }
         } catch (e) {
           const message = e instanceof Error ? e.message : String(e)
-          return /\b404\b/.test(message) ? { files: [] } : { files: [], error: message }
+          return /\bHTTP\s+404\b/i.test(message) ? { files: [] } : { files: [], error: message }
         }
       }
       const [huggingface, modelscope] = await Promise.all(sites.map(load))
@@ -187,15 +188,13 @@ export function bulkRows(local: InventoryFile[], manifests: Manifests, preferred
 export function reviewGroup(row: BulkRow, source: Source): ReviewGroup {
   const match = row.matches.find((m) => m.source === source)!
   return {
-    allowDifference:
-      !row.auto &&
-      match.files.some(
-        (r, i) =>
-          !r.sha256 ||
-          r.size !== row.local[i].size ||
-          (row.local[i].localSha && row.local[i].localSha !== r.sha256),
-      ),
     files: match.files.map((f, i) => ({
+      allowDifference:
+        !row.auto &&
+        (!f.sha256 ||
+          f.size !== row.local[i].size ||
+          Boolean(row.local[i].localSha && row.local[i].localSha !== f.sha256)),
+      localSha: row.local[i].localSha,
       path: row.local[i].path,
       remotePath: f.path,
       remoteSize: f.size,

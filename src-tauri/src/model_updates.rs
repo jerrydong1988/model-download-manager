@@ -1475,10 +1475,11 @@ mod tests {
         f.put(names[1], b"diff");
         let entries: Vec<_> = names.iter().map(|n| (*n, b"same".as_slice())).collect();
         let group = |names: &[&str], allow_difference| BulkGroup {
-            allow_difference,
             files: names
                 .iter()
                 .map(|name| BulkFile {
+                    allow_difference: allow_difference && *name == "m-00002-of-00002.gguf",
+                    local_sha: None,
                     path: f.target(name).to_string_lossy().into_owned(),
                     remote_path: name.to_string(),
                     remote_size: 4,

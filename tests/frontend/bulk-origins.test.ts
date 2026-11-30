@@ -47,7 +47,7 @@ test('preview reads each manifest once, switches preference offline, and falls b
   )
   assert.ok(rows.every((r) => r.auto))
   assert.ok(bulkRows(inventory, data, 'huggingface').every((r) => r.suggested === 'huggingface'))
-  assert.equal(reviewGroup(rows[0], 'modelscope').allowDifference, false)
+  assert.equal(reviewGroup(rows[0], 'modelscope').files[0].allowDifference, false)
 })
 test('size and digest differences, ambiguous paths, and unavailable sites require review', () => {
   const f = local('org/repo/a.gguf')
@@ -71,5 +71,5 @@ test('size and digest differences, ambiguous paths, and unavailable sites requir
   ])
   const mismatch = bulkRows([{ ...f, localSha: 'old' }], data, 'huggingface')[0]
   assert.equal(mismatch.auto, false)
-  assert.equal(reviewGroup(mismatch, 'huggingface').allowDifference, true)
+  assert.equal(reviewGroup(mismatch, 'huggingface').files[0].allowDifference, true)
 })

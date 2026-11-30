@@ -207,15 +207,26 @@ export function BulkBindDialog({
                         {row.repo || row.id} · {row.reason}
                       </p>
                       {row.suggested && !row.auto && (
-                        <p className="break-all text-meta">
-                          {row.matches
-                            .find((m) => m.source === (choices[row.id] ?? row.suggested))
-                            ?.files.map((f) => f.path)
-                            .join('、')}
-                        </p>
+                        <details className="text-meta text-fg-secondary">
+                          <summary className="cursor-pointer">核对路径与大小</summary>
+                          {row.local.map((file, i) => (
+                            <div key={file.path} className="mt-1 break-all">
+                              <p>
+                                本地 · {file.path} · {formatBytes(file.size)}
+                              </p>
+                              {row.matches.map((m) => (
+                                <p key={m.source}>
+                                  {SOURCE_LABEL[m.source]} · {m.files[i].path} ·{' '}
+                                  {formatBytes(m.files[i].size)} ·{' '}
+                                  {m.files[i].sha256?.slice(0, 12) ?? '无摘要'}
+                                </p>
+                              ))}
+                            </div>
+                          ))}
+                        </details>
                       )}
                     </div>
-                    {row.suggested ? (
+                    {row.suggested && (
                       <select
                         aria-label={`跟踪源 ${row.id}`}
                         disabled={working}
@@ -231,7 +242,8 @@ export function BulkBindDialog({
                           </option>
                         ))}
                       </select>
-                    ) : (
+                    )}
+                    {!row.auto && (
                       <Button
                         size="xs"
                         variant="ghost"

@@ -523,12 +523,12 @@ fn save_checked(
     revision: &str,
     pairs: &[(PathBuf, RepoFile)],
     group_only: bool,
-    bulk_allow_difference: Option<bool>,
+    review: Option<&[BulkFile]>,
     progress: &dyn Fn(&Path, u64),
 ) -> Result<(), String> {
     let mut origins = Vec::with_capacity(pairs.len());
     let mut stamps = Vec::with_capacity(pairs.len());
-    for (path, remote) in pairs {
+    for (index, (path, remote)) in pairs.iter().enumerate() {
         if !path.is_file()
             || !is_weight(util::classify_file(&path.to_string_lossy()))
             || !is_weight(remote.kind)
@@ -545,13 +545,21 @@ fn save_checked(
             .sha256
             .as_deref()
             .and_then(integrity::normalize_sha256);
-        let matches = sha.as_ref() == Some(&local_sha);
+        let matches = sha.as_ref() == Some(&local_sha) && (remote.size == 0 || remote.size == size);
         progress(path, size);
-        if bulk_allow_difference == Some(false) && (!matches || remote.size != size) {
-            return Err(format!(
-                "{}：内容与远端不同或缺少可靠摘要。请重新预览并手动选择。",
-                path.display()
-            ));
+        if let Some(selections) = review {
+            let selected = &selections[index];
+            if selected.local_size != size
+                || selected.local_sha.as_ref().is_some_and(|h| h != &local_sha)
+            {
+                return Err(format!("{} 在预览后发生变化，请重新核对", path.display()));
+            }
+            if !selected.allow_difference && (!matches || remote.size != size) {
+                return Err(format!(
+                    "{}：内容与远端不同或缺少可靠摘要。请重新预览并手动选择。",
+                    path.display()
+                ));
+            }
         }
         origins.push(Origin {
             group_only,
@@ -581,7 +589,7 @@ fn save_checked(
             return Err(format!("文件正被任务使用：{}", path.display()));
         }
     }
-    if bulk_allow_difference.is_some() {
+    if review.is_some() {
         state.origins.record_tasks(&tasks)?;
         state.origins.access(|entries| {
             if origins.iter().any(|o| entries.contains_key(&key(&o.path))) {
@@ -600,6 +608,8 @@ fn save_checked(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BulkFile {
+    pub allow_difference: bool,
+    pub local_sha: Option<String>,
     pub path: String,
     pub remote_path: String,
     pub remote_size: u64,
@@ -610,7 +620,6 @@ pub struct BulkFile {
 #[serde(rename_all = "camelCase")]
 pub struct BulkGroup {
     pub files: Vec<BulkFile>,
-    pub allow_difference: bool,
 }
 #[derive(Serialize)]
 pub struct BulkResult {
@@ -666,7 +675,7 @@ pub fn bind_reviewed(
                     &repo.revision,
                     &pairs,
                     false,
-                    Some(g.allow_difference),
+                    Some(&g.files),
                     &progress,
                 )
             })();

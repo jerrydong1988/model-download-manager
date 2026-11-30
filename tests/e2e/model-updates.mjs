@@ -123,7 +123,7 @@ try {
   await client.waitFor(`${dialog}?.innerText.includes('已关联 3 个文件')`)
   const batches=await client.evaluate("window.__MDM_MOCK_CALLS__.filter(c=>c.command==='bind_reviewed_origins').map(c=>c.args)")
   assert.equal(batches.length,2);assert.ok(batches.some(b=>b.source==='modelscope'&&b.repoId==='org/demo'));assert.ok(batches.some(b=>b.source==='huggingface'&&b.repoId==='org/solo'))
-  assert.ok(batches.every(b=>b.groups.every(g=>!g.allowDifference && g.files.every(f=>!f.remotePath.endsWith('older.gguf')))))
+  assert.ok(batches.every(b=>b.groups.every(g=>g.files.every(f=>!f.allowDifference && !f.remotePath.endsWith('older.gguf')))))
   await click('完成',dialog)
   await client.waitFor(`[...${panel}.querySelectorAll('summary')].some(el=>el.innerText.includes('来源未知 · 1 个文件'))`)
   console.log('Passed: dual-site bulk binding previews once per source and repository, saves selected tracking sources, and skips differences')

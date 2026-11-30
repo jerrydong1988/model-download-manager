@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { Source } from '../../types'
-import { getRepoDetail, invokeCmd, toErrorText } from '../../lib/ipc'
+import { getRepoDetail, invokeCmd, toErrorText, verifyLibraryDigests } from '../../lib/ipc'
 import {
   checkGroups,
   checkLabels,
   groupOrigins,
+  pendingDigestBatches,
+  type DigestReport,
   type CheckGroup,
   type CheckRow,
   type InventoryFile,
@@ -241,6 +243,13 @@ export function LibraryUpdateCheck({
   const [limits, setLimits] = useState<Record<string, number>>({})
   const revealMore = (id: string) => setLimits((old) => ({ ...old, [id]: (old[id] ?? 50) + 100 }))
   const [alternates, setAlternates] = useState<Record<string, CheckGroup>>({})
+  const digestBatches = useMemo(() => pendingDigestBatches(groups), [groups])
+  const [digestProgress, setDigestProgress] = useState('')
+  const [digestReport, setDigestReport] = useState<DigestReport[]>([])
+  useEffect(() => {
+    setDigestReport([])
+    setDigestProgress('')
+  }, [request, scope])
   const generation = useRef(0)
   const toast = useAppStore((s) => s.pushToast)
   const setPage = useAppStore((s) => s.setPage)
@@ -309,6 +318,38 @@ export function LibraryUpdateCheck({
   const displayed = groups.map((g) => alternates[g.id] ?? g)
   const rows = displayed.flatMap((g) => g.rows)
   const candidates = rows.filter(canUpdate)
+  const digestCount = digestBatches.reduce((n, b) => n + b.paths.length, 0)
+  const verify = async () => {
+    const id = generation.current
+    const reports: DigestReport[] = []
+    setBusy(true)
+    setDigestReport([])
+    setError('')
+    try {
+      for (const batch of digestBatches) {
+        if (generation.current !== id) break
+        const offset = reports.length
+        setDigestProgress(`正在读取原仓库清单 · ${batch.repoId} · ${batch.revision}`)
+        try {
+          const checked = await verifyLibraryDigests(batch, ({ index, path, bytes }) => {
+            if (generation.current === id) {
+              setDigestProgress(`正在核对 ${offset + index + 1}/${digestCount} · ${path.split(/[\\/]/).pop()} · ${formatBytes(bytes)}`)
+            }
+          })
+          reports.push(...checked)
+        } catch (e) {
+          for (const path of batch.paths) reports.push({ path, error: toErrorText(e) })
+        }
+      }
+      if (generation.current === id) {
+        setDigestReport(reports)
+        setRepeat((n) => n + 1)
+      }
+    } finally {
+      setDigestProgress('')
+      setBusy(false)
+    }
+  }
   const retry = async (group: CheckGroup) => {
     const id = generation.current
     setBusy(true)
@@ -432,6 +473,11 @@ export function LibraryUpdateCheck({
             ? `正在检查 ${finished}/${groups.length} 个仓库来源…`
             : `${groups.length} 个仓库来源 · 可更新 ${rows.filter((r) => r.status === 'update').length} 项 · 待修复或替换 ${candidates.filter((r) => r.status !== 'update').length} 项 · 检查失败 ${groups.filter((g) => g.error).length} 项`}
         </p>
+        {digestCount > 0 && (
+          <Button size="sm" variant="secondary" title="按每个文件记录的原仓库和分支核对 SHA-256" disabled={controlsBusy} onClick={() => void verify()}>
+            批量核对摘要（{digestCount}）
+          </Button>
+        )}
         {candidates.length > 0 && (
           <div className="ml-auto flex gap-2">
             <Button
@@ -450,6 +496,22 @@ export function LibraryUpdateCheck({
           </div>
         )}
       </div>
+      {digestProgress && <p role="status" className="break-all text-meta">{digestProgress}</p>}
+      {digestReport.length > 0 && (
+        <div className="space-y-1 text-meta">
+          <p role="status">
+            已核对 {digestReport.filter((r) => 'status' in r).length} 个文件 · 一致 {digestReport.filter((r) => 'status' in r && r.status === 'matched').length}
+            {' · '}内容不同 {digestReport.filter((r) => 'status' in r && r.status === 'different').length}
+            {' · '}远端缺少摘要 {digestReport.filter((r) => 'status' in r && r.status === 'unavailable').length}
+          </p>
+          {digestReport.some((r) => 'error' in r) && (
+            <details>
+              <summary className="cursor-pointer">查看核对失败的文件（{digestReport.filter((r) => 'error' in r).length}）</summary>
+              {digestReport.map((r) => 'error' in r && <p className="break-all" key={r.path}>{r.path} · {r.error}</p>)}
+            </details>
+          )}
+        </div>
+      )}
       {error && (
         <p role="alert" className="text-secondary text-danger">
           {error}
@@ -518,7 +580,9 @@ export function LibraryUpdateCheck({
                     ? '来源差异'
                     : alternates[g.id] && r.status === 'current'
                       ? '同内容，可复用'
-                      : checkLabels[r.status]}
+                      : alternates[g.id] && r.status === 'remoteUnhashed'
+                        ? '该来源缺少 SHA-256'
+                        : checkLabels[r.status]}
                 </span>
                 {canUpdate(r) && <span>{r.bytes ? formatBytes(r.bytes) : '大小待核对'}</span>}
               </label>

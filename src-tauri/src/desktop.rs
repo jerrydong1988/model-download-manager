@@ -110,6 +110,7 @@ pub fn run() {
             commands::library_update_inventory,
             commands::bind_library_source,
             commands::bind_reviewed_origins,
+            commands::verify_library_digests,
             commands::list_model_updates,
             commands::model_update_action,
             commands::start_downloads,

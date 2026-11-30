@@ -127,4 +127,27 @@ try {
   await click('完成',dialog)
   await client.waitFor(`[...${panel}.querySelectorAll('summary')].some(el=>el.innerText.includes('来源未知 · 1 个文件'))`)
   console.log('Passed: dual-site bulk binding previews once per source and repository, saves selected tracking sources, and skips differences')
+  await client.navigate('http://127.0.0.1:4173/?mock=1&verifyDigests=1#/library')
+  await client.waitFor(`[...${libraryPage}?.querySelectorAll('button:enabled') ?? []].some(b=>b.innerText.trim()==='检查权重更新')`)
+  await click('检查权重更新', libraryPage)
+  await client.waitFor(`[...${panel}?.querySelectorAll('button:enabled') ?? []].some(b=>b.innerText.trim()==='批量核对摘要（3）')`)
+  await click('批量核对摘要（3）', panel)
+  await client.waitFor(`${panel}?.innerText.includes('本地摘要已保存，原仓库缺少 SHA-256')`)
+  assert.ok((await client.evaluate(`${panel}.innerText`)).includes('已核对 3 个文件 · 一致 1 · 内容不同 1 · 远端缺少摘要 1'))
+  const verified = await client.evaluate("window.__MDM_MOCK_CALLS__.filter(c=>c.command==='verify_library_digests').map(c=>c.args)")
+  assert.equal(verified.length, 1)
+  assert.deepEqual([verified[0].source, verified[0].repoId, verified[0].revision, verified[0].paths.length], ['huggingface','org/digest','weights-v2',3])
+  assert.equal(await client.evaluate("window.__MDM_MOCK_CALLS__.some(c=>['start_downloads','prepare_model_update'].includes(c.command))"), false)
+  console.log('Passed: digest verification runs from the library and reports matches, differences and absent remote digests')
+
+  await click('展开全部', libraryPage)
+  const fileName = 'mtp-Qwen3.8-Flash-Next-shared-Q4_K_M.gguf'
+  const label = `document.querySelector('[role="treeitem"] span[title$="${fileName}"]')`
+  for (const [width, wide] of [[2560,true],[820,false],[2560,true]]) {
+    await client.send('Emulation.setDeviceMetricsOverride', { width, height: 1200, deviceScaleFactor: 1, mobile: false })
+    await client.waitFor(`!!${label} && (${label}.firstChild.textContent === ${JSON.stringify(fileName)}) === ${wide}`)
+    assert.ok(await client.evaluate(`${label}.getBoundingClientRect().right <= ${label}.closest('[role=treeitem]').children[1].getBoundingClientRect().left`))
+    if (!wide) assert.ok(await client.evaluate(`${label}.firstChild.textContent.endsWith('.gguf') && ${label}.firstChild.textContent.includes('…')`))
+  }
+  console.log('Passed: model filename uses spare column space and recovers in full after narrowing and widening the window')
 } finally { await client.close() }

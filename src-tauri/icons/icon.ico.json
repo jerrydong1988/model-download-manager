@@ -2,6 +2,6 @@
   "origin": "Original Model Download Manager vector artwork",
   "source": "assets/icons/app-icon.svg",
   "generator": "npm run icons",
-  "license": "MIT",
+  "license": "LicenseRef-MITNC-1.0",
   "svgSha256": "a300f1321b1fcf472ce0e95e62c3ddd39aecdea7af2fb41b7949644e50e25dc0"
 }

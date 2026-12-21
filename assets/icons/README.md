@@ -47,6 +47,6 @@ PNG 内嵌来源、源 SVG 的 SHA-256 和授权信息；ICO 来源记录在同�
 
 ## 来源与许可
 
-12 枚原创图形：BrandMark、Compass（仓库目录）、DownloadQueue、Library、Boxes（权重）、Projector、Grid3x3（矩阵）、FileCog、FolderTree、GitBranch、HardDrive、Gauge。它们按项目 [MIT 许可](LICENSE-project.txt) 提供。
+12 枚原创图形：BrandMark、Compass（仓库目录）、DownloadQueue、Library、Boxes（权重）、Projector、Grid3x3（矩阵）、FileCog、FolderTree、GitBranch、HardDrive、Gauge。它们按项目 [MITNC-1.0 许可](LICENSE-project.txt) 提供。
 
 其余 58 枚通用图形来自 Lucide 0.453.0，保留 [ISC 许可](LICENSE-lucide.txt)。没有模仿或改绘 HuggingFace、ModelScope、Apple 的品牌标识。

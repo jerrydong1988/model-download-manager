@@ -17,7 +17,7 @@ const iconSvg = (name, color = 'currentColor') => {
 }
 function embedOrigin(file, source) {
   const png=readFileSync(file)
-  const text=Buffer.from(`impeccable:prompt\0Origin: original vector ${source}; rasterized with Tauri icon CLI. Copyright 2026 jerrydong1988, MIT. SVG sha256 ${createHash('sha256').update(readFileSync(join(root,source))).digest('hex')}`)
+  const text=Buffer.from(`impeccable:prompt\0Origin: original vector ${source}; rasterized with Tauri icon CLI. Copyright 2026 jerrydong1988, LicenseRef-MITNC-1.0. SVG sha256 ${createHash('sha256').update(readFileSync(join(root,source))).digest('hex')}`)
   const type=Buffer.from('tEXt')
   const crcInput=Buffer.concat([type,text])
   let crc=0xffffffff
@@ -96,7 +96,7 @@ if (!process.argv.includes('--vectors-only')) {
       embedOrigin(join(directory,file),file.startsWith('tray-')?'assets/icons/tray-icon.svg':'assets/icons/app-icon.svg')
     }
   }
-  const provenance={origin:'Original Model Download Manager vector artwork',source:'assets/icons/app-icon.svg',generator:'npm run icons',license:'MIT',svgSha256:createHash('sha256').update(appSvg+'\n').digest('hex')}
+  const provenance={origin:'Original Model Download Manager vector artwork',source:'assets/icons/app-icon.svg',generator:'npm run icons',license:'LicenseRef-MITNC-1.0',svgSha256:createHash('sha256').update(appSvg+'\n').digest('hex')}
   for(const file of [join(dest,'icon.ico'),join(out,'app-icon.ico')])writeFileSync(file+'.json',JSON.stringify(provenance,null,2)+'\n')
 }
 console.log(`Exported ${Object.keys(catalog).length} SVG icons, preview and ${process.argv.includes('--vectors-only')?'React exports':'native desktop assets'}.`)

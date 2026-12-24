@@ -43,6 +43,7 @@ struct MockRequest {
     /// `Range: bytes=N-M` 的结束偏移（v0.2.0 分段下载测试使用）。
     range_end: Option<u64>,
     if_range: Option<String>,
+    cache_control: Option<String>,
 }
 
 struct MockResponse {
@@ -140,8 +141,12 @@ where
                 let mut range_start = None;
                 let mut range_end = None;
                 let mut if_range = None;
+                let mut cache_control = None;
                 for line in lines {
                     if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("cache-control") {
+                            cache_control = Some(value.trim().to_string());
+                        }
                         if name.eq_ignore_ascii_case("if-range") {
                             if_range = Some(value.trim().to_string());
                         }
@@ -162,6 +167,7 @@ where
                     range_start,
                     range_end,
                     if_range,
+                    cache_control,
                 };
                 let response = handler(index, &request);
 
@@ -296,7 +302,9 @@ async fn resumes_after_mid_stream_disconnect() {
                     )
                     .header("ETag", "\"v1\"")
             }
-            None => MockResponse::ok(full).truncated(300).header("ETag", "\"v1\""),
+            None => MockResponse::ok(full)
+                .truncated(300)
+                .header("ETag", "\"v1\""),
         }
     })
     .await;
@@ -1011,6 +1019,86 @@ async fn segmented_retries_failed_chunk() {
         counter.load(Ordering::SeqCst)
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn segmented_version_conflict_revalidates_only_the_missing_range() {
+    let dir = unique_dir("seg-revalidate");
+    let (url, calls) = spawn_mock_server(|_, req| {
+        if req.range_end == Some(0) {
+            return range_response(&content(), req);
+        }
+        assert_eq!(req.if_range.as_deref(), Some("\"v1\""));
+        match (req.range_start, req.range_end) {
+            (Some(350), Some(499)) if req.cache_control.is_none() => {
+                // A stale CDN response must never be written, even with a valid range.
+                range_body(&[0xff; TOTAL], req).header("ETag", "\"v2\"")
+            }
+            (Some(350), Some(499)) => {
+                assert_eq!(req.cache_control.as_deref(), Some("no-cache"));
+                range_response(&content(), req)
+            }
+            (Some(750), Some(999)) => range_response(&content(), req),
+            _ => panic!("unexpected range"),
+        }
+    })
+    .await;
+    let mut ctx = build_auto_context(&dir, url, TaskControl::new(), TOTAL as u64, 2, Some(250), 1);
+    ctx.source = Source::Modelscope;
+    let retries = Arc::new(AtomicU64::new(0));
+    let observed = retries.clone();
+    ctx.on_retry = Some(Arc::new(move |n| {
+        observed.store(n.into(), Ordering::SeqCst)
+    }));
+    let mut partial = content();
+    partial[350..500].fill(0);
+    partial[750..].fill(0);
+    std::fs::write(&ctx.part_path, partial).unwrap();
+    util::atomic_write_json(
+        &ctx.meta_path,
+        &serde_json::json!({
+            "repoId":"org/model", "remotePath":"model.safetensors", "total":TOTAL,
+            "etag":"\"v1\"", "chunkSize":250, "chunks":[250,100,250,0]
+        }),
+    )
+    .unwrap();
+
+    run_transfer_auto(ctx).await.unwrap();
+    assert_eq!(read_final(&dir), content());
+    assert_eq!(calls.load(Ordering::SeqCst), 4); // probe, two gaps, one retry
+    assert_eq!(retries.load(Ordering::SeqCst), 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn segmented_version_conflict_exhausts_budget_without_changing_checkpoint() {
+    let dir = unique_dir("seg-persistent-conflict");
+    let (url, calls) = spawn_mock_server(|_, req| {
+        let modified = if req.range_end == Some(0) {
+            "Wed, 21 Oct 2015 07:28:00 GMT"
+        } else {
+            "Wed, 21 Oct 2015 07:31:00 GMT"
+        };
+        range_response(&content(), req)
+            .header("Last-Modified", modified)
+            .header("Date", "Wed, 21 Oct 2015 07:35:00 GMT")
+    })
+    .await;
+    let ctx = build_auto_context(&dir, url, TaskControl::new(), TOTAL as u64, 2, Some(500), 1);
+    seed_legacy_meta_with_etag(&dir, TOTAL as u64, "\"v1\"");
+    std::fs::write(&ctx.part_path, &content()[..500]).unwrap();
+    let error = run_transfer_auto(ctx).await.unwrap_err();
+    assert!(error.contains("已保留断点"), "{error}");
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert!(!dir.join("model.safetensors").exists());
+    let part = std::fs::read(dir.join("model.safetensors.part")).unwrap();
+    assert_eq!(&part[..500], &content()[..500]);
+    assert_eq!(&part[500..], &[0; 500]);
+    let meta: serde_json::Value =
+        util::read_json_opt(&dir.join("model.safetensors.part.json")).unwrap();
+    assert_eq!(meta["chunks"], serde_json::json!([500, 0]));
+    assert_eq!(meta["lastModified"], "Wed, 21 Oct 2015 07:28:00 GMT");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]

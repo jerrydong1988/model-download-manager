@@ -2224,7 +2224,7 @@ dependencies = [
 
 [[package]]
 name = "model-download-manager"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "bytes",
  "dunce",

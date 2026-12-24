@@ -2,7 +2,7 @@
   "name": "model-download-manager",
   "private": true,
   "license": "SEE LICENSE IN LICENSE",
-  "version": "0.8.2",
+  "version": "0.8.3",
   "type": "module",
   "description": "ModelScope / HuggingFace 模型下载管理器",
   "scripts": {

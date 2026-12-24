@@ -703,6 +703,7 @@ async fn fetch_chunk(
     job: Job,
 ) -> Result<(), ChunkEnd> {
     let mut retries = 0u32;
+    let mut revalidate = false;
     loop {
         if shared.control.is_cancelled() {
             return Err(ChunkEnd::Cancelled);
@@ -726,6 +727,9 @@ async fn fetch_chunk(
         if let Some(validator) = if_range_value(plan.etag.as_deref(), plan.last_modified.as_deref())
         {
             request = request.header(reqwest::header::IF_RANGE, validator);
+        }
+        if revalidate {
+            request = request.header(reqwest::header::CACHE_CONTROL, "no-cache");
         }
         if let Some(token) = plan.auth_token.as_deref() {
             request = request.bearer_auth(token);
@@ -763,9 +767,15 @@ async fn fetch_chunk(
                     etag.as_deref(),
                     modified.as_deref(),
                 ) {
-                    return Err(ChunkEnd::Fatal(DownloadError::non_retryable(
-                        "远端文件版本在下载期间变化，请重试任务",
-                    )));
+                    // A cache may have served a different revision. Keep the original
+                    // If-Range and offset, and never write the conflicting response.
+                    drop(response);
+                    revalidate = true;
+                    let reason = "分块版本标记与初始响应不一致，已保留断点。请刷新仓库核对文件版本";
+                    if let Some(end) = retry_or_end(ctx, shared, &mut retries, reason).await {
+                        return Err(end);
+                    }
+                    continue;
                 }
                 let range_ok = content_range
                     .map(|range| {

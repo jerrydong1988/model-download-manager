@@ -69,10 +69,15 @@ try {
   await client.evaluate(`${page}.querySelector('[aria-label^="暂停整批更新"]').click()`)
   await client.waitFor(`${page}.querySelector('[data-model-update]')?.innerText.includes('更新已暂停')`)
   assert.ok(!(await client.evaluate(`${page}.querySelector('[data-model-update]').innerText`)).includes('8.00 MB/s'))
-  await client.evaluate(`${page}.querySelector('[aria-label^="继续整批更新"]').click()`)
+  // The paused label can render before the pending pause action releases the controls.
+  const resumeButton = `${page}.querySelector('button:enabled[aria-label^="继续整批更新"]')`
+  await client.waitFor(`!!${resumeButton}`)
+  await client.evaluate(`${resumeButton}.click()`)
+  await client.waitFor("window.__MDM_MOCK_CALLS__.some(c => c.command === 'model_update_action' && c.args.action === 'resume')")
   await client.waitFor(`${page}.querySelector('[data-model-update]')?.innerText.includes('8.00 MB/s')`)
   const calls = await client.evaluate('window.__MDM_MOCK_CALLS__')
   assert.equal(calls.filter(c=>c.command==='model_update_action' && c.args.action==='pause').length,1)
+  assert.equal(calls.filter(c=>c.command==='model_update_action' && c.args.action==='resume').length,1)
   assert.equal(calls.filter(c=>c.command==='pause_download' && c.args.taskId.startsWith('model-update:')).length,0)
   console.log('Passed: update files, speed, ETA and batch controls are integrated into every queue view')
   await client.navigate('http://127.0.0.1:4173/?mock=1&checkLibrary=1#/library')

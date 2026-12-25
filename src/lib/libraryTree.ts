@@ -9,7 +9,10 @@
  */
 
 import type { FileKind, LocalFile } from '../types'
-import { normalizeDownloadDir } from './downloadPaths'
+import { normalizeDownloadDir } from './downloadPaths.ts'
+import { normalizeSlashes, pathKey, relativePathOf } from './pathNormalize.ts'
+
+export { normalizeSlashes, relativePathOf } from './pathNormalize.ts'
 
 export interface LibraryFileEntry extends LocalFile {
   /** 相对所属扫描根的路径（使用 `/` 分隔）；「其他位置」下为规范化后的绝对路径 */
@@ -52,28 +55,11 @@ export function isFilterActive(filters: LibraryFilters): boolean {
   return filters.query.trim().length > 0 || filters.kind !== 'all'
 }
 
-/** 统一为 `/` 分隔、折叠重复分隔符、去掉结尾分隔符。 */
-export function normalizeSlashes(value: string): string {
-  return value.replace(/\\/g, '/').replace(/\/{2,}/g, '/').replace(/\/+$/, '')
-}
-
 export function baseNameOf(dir: string): string {
   const normalized = normalizeSlashes(dir)
   if (!normalized) return ''
   const index = normalized.lastIndexOf('/')
   return index >= 0 ? normalized.slice(index + 1) : normalized
-}
-
-/** 绝对路径 → 相对下载根的路径；不在该根下时返回 null。 */
-export function relativePathOf(filePath: string, baseDir: string): string | null {
-  const base = normalizeSlashes(baseDir)
-  if (!base) return null
-  const normalized = normalizeSlashes(filePath)
-  const lowerBase = base.toLowerCase()
-  const lowerPath = normalized.toLowerCase()
-  if (lowerPath === lowerBase) return ''
-  if (!lowerPath.startsWith(`${lowerBase}/`)) return null
-  return normalized.slice(base.length + 1)
 }
 
 /** 相对路径 → 绝对路径（打开目录用，Windows 反斜杠格式）。 */
@@ -91,7 +77,7 @@ export function normalizeRootDirs(roots: string[]): string[] {
     if (typeof raw !== 'string') continue
     const root = normalizeDownloadDir(raw)
     if (!root) continue
-    const key = normalizeSlashes(root).toLowerCase()
+    const key = pathKey(root)
     if (seen.has(key)) continue
     seen.add(key)
     result.push(root)
@@ -101,11 +87,11 @@ export function normalizeRootDirs(roots: string[]): string[] {
 
 /** 文件是否属于某个扫描根（优先使用 LocalFile.rootDir，缺省按路径前缀兜底）。 */
 export function fileBelongsToRoot(file: LocalFile, root: string): boolean {
-  const normalizedRoot = normalizeSlashes(root).toLowerCase()
+  const normalizedRoot = pathKey(root)
   if (!normalizedRoot) return false
-  const declared = file.rootDir ? normalizeSlashes(file.rootDir).toLowerCase() : ''
+  const declared = file.rootDir ? pathKey(file.rootDir) : ''
   if (declared) return declared === normalizedRoot
-  const normalizedPath = normalizeSlashes(file.path).toLowerCase()
+  const normalizedPath = pathKey(file.path)
   return (
     normalizedPath === normalizedRoot || normalizedPath.startsWith(`${normalizedRoot}/`)
   )
@@ -189,11 +175,11 @@ export function buildLibraryTree(
   )
   const nodeByRootKey = new Map<string, LibraryDir>()
   for (const node of rootNodes) {
-    nodeByRootKey.set(normalizeSlashes(node.rootDir).toLowerCase(), node)
+    nodeByRootKey.set(pathKey(node.rootDir), node)
   }
   const dirsByRoot = new Map<string, Map<string, LibraryDir>>()
   for (const node of rootNodes) {
-    dirsByRoot.set(normalizeSlashes(node.rootDir).toLowerCase(), new Map([['', node]]))
+    dirsByRoot.set(pathKey(node.rootDir), new Map([['', node]]))
   }
 
   const external = createDir(EXTERNAL_PATH, EXTERNAL_PATH, '', '其他位置', 0, {
@@ -202,16 +188,16 @@ export function buildLibraryTree(
   let externalCount = 0
 
   const findRoot = (file: LocalFile): LibraryDir | null => {
-    const declared = file.rootDir ? normalizeSlashes(file.rootDir).toLowerCase() : ''
+    const declared = file.rootDir ? pathKey(file.rootDir) : ''
     if (declared && nodeByRootKey.has(declared)) {
       return nodeByRootKey.get(declared) ?? null
     }
     // 兜底：最长前缀匹配（旧后端未返回 rootDir 时仍可分组）。
-    const normalizedPath = normalizeSlashes(file.path).toLowerCase()
+    const normalizedPath = pathKey(file.path)
     let matched: LibraryDir | null = null
     let matchedLength = -1
     for (const root of roots) {
-      const base = normalizeSlashes(root).toLowerCase()
+      const base = pathKey(root)
       if (!base) continue
       if (!normalizedPath.startsWith(`${base}/`)) continue
       if (base.length > matchedLength) {
@@ -243,7 +229,7 @@ export function buildLibraryTree(
     }
     const segments = relative.split('/').filter(Boolean)
     const fileName = segments.pop() ?? file.name
-    const dirs = dirsByRoot.get(normalizeSlashes(rootNode.rootDir).toLowerCase())
+    const dirs = dirsByRoot.get(pathKey(rootNode.rootDir))
     if (!dirs) continue
     let parent = rootNode
     let currentPath = ''

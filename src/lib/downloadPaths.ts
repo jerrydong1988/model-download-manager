@@ -1,4 +1,5 @@
 import type { DownloadTask, Source } from '../types'
+import { pathKey } from './pathNormalize.ts'
 
 /** Preserve Windows drive/UNC roots while removing redundant trailing separators. */
 export function normalizeDownloadDir(value: string): string {
@@ -8,7 +9,7 @@ export function normalizeDownloadDir(value: string): string {
 }
 
 export function downloadPathKey(value: string): string {
-  return value.replace(/^\\\\\?\\/, '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+  return pathKey(value)
 }
 
 export function downloadFinalPath(saveDir: string, source: Source, repoId: string, revision: string, remotePath: string): string {

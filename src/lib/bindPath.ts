@@ -1,11 +1,15 @@
+import { shardOf } from './fileSelection.ts'
+import type { InventoryFile } from './libraryUpdates'
+import { normalizeSlashes, relativePathOf } from './pathNormalize.ts'
+
 /** Use the repository layout under the scan root only when the full repo ID matches. */
 export function suggestedRemotePath(localPath: string, rootDir: string, repoId: string): string {
-  const path = localPath.replace(/\\/g, '/')
-  const root = rootDir.replace(/\\/g, '/').replace(/\/+$/, '')
+  const path = normalizeSlashes(localPath)
+  const root = normalizeSlashes(rootDir)
   const id = repoId.trim().replace(/^\/+|\/+$/g, '')
-  const prefix = root + '/' + id + '/'
-  if (root && id && path.toLowerCase().startsWith(prefix.toLowerCase())) {
-    return path.slice(prefix.length)
+  if (root && id) {
+    const relative = relativePathOf(path, `${root}/${id}`)
+    if (relative) return relative
   }
   return path.split('/').pop() ?? ''
 }
@@ -18,7 +22,7 @@ export type BindResult =
 export function bindingGroups(files: InventoryFile[]): InventoryFile[][] {
   const groups = new Map<string, InventoryFile[]>()
   for (const file of files) {
-    const shard = shardOf(file.path.replace(/\\/g, '/'))
+    const shard = shardOf(normalizeSlashes(file.path))
     const key = shard ? JSON.stringify([shard.groupId, shard.total]) : file.path
     const group = groups.get(key) ?? []
     group.push(file)
@@ -28,5 +32,3 @@ export function bindingGroups(files: InventoryFile[]): InventoryFile[][] {
     group.sort((a, b) => a.path.localeCompare(b.path, undefined, { numeric: true })),
   )
 }
-import { shardOf } from './fileSelection.ts'
-import type { InventoryFile } from './libraryUpdates'

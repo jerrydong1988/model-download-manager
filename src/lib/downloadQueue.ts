@@ -1,8 +1,8 @@
 import type { DownloadTask } from '../types'
 import type { ModelUpdate } from './modelUpdates'
+import { pathKey } from './pathNormalize.ts'
 
 export type QueueTask = DownloadTask & { modelUpdate?: { id: string; phase: ModelUpdate['phase']; label: string } }
-const pathKey = (path: string) => path.replace(/\\/g, '/').toLowerCase()
 
 export type RepositoryUpdateScope = Pick<ModelUpdate, 'source' | 'repoId' | 'revision'>
 

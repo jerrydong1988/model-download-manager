@@ -7,8 +7,33 @@ export function normalizeDownloadDir(value: string): string {
   return trimmed.replace(/[\\/]+$/, '')
 }
 
+/** Strip leading Windows verbatim prefix (`\\?\`), unify to `/`, collapse repeated slashes, and remove trailing slashes. */
+export function normalizeSlashes(value: string): string {
+  return value
+    .replace(/^\\\\\?\\/, '')
+    .replace(/\\/g, '/')
+    .replace(/\/{2,}/g, '/')
+    .replace(/\/+$/, '')
+}
+
+export function pathKey(value: string): string {
+  return normalizeSlashes(value).toLowerCase()
+}
+
+/** Convert an absolute path to a `/`-separated path relative to `baseDir`, or `null` if outside `baseDir`. */
+export function relativePathOf(filePath: string, baseDir: string): string | null {
+  const base = normalizeSlashes(baseDir)
+  if (!base) return null
+  const normalized = normalizeSlashes(filePath)
+  const lowerBase = base.toLowerCase()
+  const lowerPath = normalized.toLowerCase()
+  if (lowerPath === lowerBase) return ''
+  if (!lowerPath.startsWith(`${lowerBase}/`)) return null
+  return normalized.slice(base.length + 1)
+}
+
 export function downloadPathKey(value: string): string {
-  return value.replace(/^\\\\\?\\/, '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+  return pathKey(value)
 }
 
 export function downloadFinalPath(saveDir: string, source: Source, repoId: string, revision: string, remotePath: string): string {

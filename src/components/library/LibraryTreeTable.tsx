@@ -20,8 +20,8 @@ import type {
   LibraryFileRow,
   LibraryTreeRow,
 } from '../../lib/libraryTree'
+import { pathKey } from '../../lib/downloadPaths'
 import { formatBytes, formatDateTime, formatRelativeTime } from '../../lib/format'
-import { normalizeSlashes } from '../../lib/libraryTree'
 import { Badge, FileKindBadge } from '../ui/Badge'
 import { Button } from '../ui/Button'
 import { PathText } from '../ui/PathText'
@@ -165,9 +165,7 @@ export function LibraryTreeTable({
     const { dir } = row
     const hasChildren = dir.dirs.length > 0 || dir.files.length > 0
     const isExternal = Boolean(dir.external)
-    const isDownloadDir =
-      row.isRoot &&
-      dir.rootDir.toLowerCase() === downloadDir.replace(/[\\/]+$/, '').toLowerCase()
+    const isDownloadDir = row.isRoot && pathKey(dir.rootDir) === pathKey(downloadDir)
     return (
       <div
         role="treeitem"
@@ -218,10 +216,10 @@ export function LibraryTreeTable({
           >
             {dir.name}
           </span>
-          {revisions?.get(normalizeSlashes(dir.absolutePath).toLowerCase()) ? (
+          {revisions?.get(pathKey(dir.absolutePath)) ? (
             <Badge tone="violet">
               <GitBranch className="h-3 w-3" aria-hidden="true" />
-              {revisions.get(normalizeSlashes(dir.absolutePath).toLowerCase())}
+              {revisions.get(pathKey(dir.absolutePath))}
             </Badge>
           ) : null}
           {!row.isRoot ? (
@@ -301,7 +299,7 @@ export function LibraryTreeTable({
           <FileIcon className={cx('h-4 w-4 shrink-0', visual.tone)} aria-hidden="true" />
           {/* 长文件名中间省略 + focus 完整路径 tooltip / 读屏全文（P1-5）。 */}
           <PathText className="flex-1" path={file.path} label={file.name} copyable={false} />
-          {duplicatePaths?.has(normalizeSlashes(file.path).toLowerCase()) ? (
+          {duplicatePaths?.has(pathKey(file.path)) ? (
             <Badge tone="amber">重复</Badge>
           ) : null}
         </div>

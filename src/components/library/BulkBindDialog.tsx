@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import type { Source } from '../../types'
 import type { InventoryFile } from '../../lib/libraryUpdates'
 import { bulkRows, probeOrigins, reviewGroup, type BulkRow, type Manifests } from '../../lib/bulkOrigins'
+import { pathKey } from '../../lib/downloadPaths'
 import { bindReviewedOrigins, getRepoDetail, toErrorText } from '../../lib/ipc'
 import { SOURCE_LABEL } from '../../lib/labels'
 import { formatBytes } from '../../lib/format'
@@ -91,12 +92,12 @@ export function BulkBindDialog({
       if (stop.current || !alive.current) break
       const items = batch.rows.map((r) => reviewGroup(r, batch.source)),
         flat = items.flatMap((g) => g.files)
-      const index = new Map(flat.map((f, i) => [f.path.replace(/\\/g, '/').toLowerCase(), i]))
+      const index = new Map(flat.map((f, i) => [pathKey(f.path), i]))
       setProgress(`正在复核 ${SOURCE_LABEL[batch.source]} · ${batch.repo}`)
       try {
         const reports = await bindReviewedOrigins(batch.source, batch.repo, items, (p) => {
           if (!alive.current) return
-          const i = index.get(p.path.replace(/\\/g, '/').toLowerCase())
+          const i = index.get(pathKey(p.path))
           setProgress(
             `核验 ${handled + (i ?? 0) + 1}/${selectedFiles.length} · ${p.path.split(/[\\/]/).pop()} · ${formatBytes(p.bytes)}${i !== undefined ? ' / ' + formatBytes(flat[i].localSize) : ''}`,
           )

@@ -1,8 +1,5 @@
 import type { DownloadTask, VerifyStatus } from '../types'
-
-function normalizePath(value: string): string {
-  return value.replace(/\\/g, '/').replace(/\/{2,}/g, '/').replace(/\/+$/, '').toLowerCase()
-}
+import { pathKey } from './downloadPaths.ts'
 
 export interface VerifyPresentation {
   label: string
@@ -10,7 +7,7 @@ export interface VerifyPresentation {
 }
 
 function sameFile(left: string, right: string): boolean {
-  return normalizePath(left) === normalizePath(right)
+  return pathKey(left) === pathKey(right)
 }
 
 /** 用下载任务上的校验结果描述本地文件。没有任务记录时视为无校验和。 */

@@ -1,17 +1,5 @@
 import type { DownloadTask, FileKind, LocalFile, RepoFile } from '../types'
-
-function normalizeSlashes(value: string): string {
-  return value.replace(/\\/g, '/').replace(/\/{2,}/g, '/').replace(/\/+$/, '')
-}
-
-function relativePathOf(filePath: string, baseDir: string): string | null {
-  const base = normalizeSlashes(baseDir)
-  if (!base) return null
-  const normalized = normalizeSlashes(filePath)
-  if (normalized.toLowerCase() === base.toLowerCase()) return ''
-  if (!normalized.toLowerCase().startsWith(`${base.toLowerCase()}/`)) return null
-  return normalized.slice(base.length + 1)
-}
+import { normalizeSlashes, pathKey, relativePathOf } from './downloadPaths.ts'
 
 export interface LibraryViewState {
   rootsKey: string
@@ -21,10 +9,6 @@ export interface LibraryViewState {
 }
 
 const VIEW_KEY = 'mdm.libraryView.v1'
-
-function pathKey(value: string): string {
-  return normalizeSlashes(value).toLowerCase()
-}
 
 function parentDir(filePath: string): string {
   const normalized = normalizeSlashes(filePath)

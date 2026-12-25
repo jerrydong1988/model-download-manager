@@ -16,7 +16,7 @@ import {
   X,
 } from '../components/icons'
 import type { FileKind, LocalFile } from '../types'
-import { normalizeDownloadDir } from '../lib/downloadPaths'
+import { normalizeDownloadDir, pathKey } from '../lib/downloadPaths'
 import {
   allExpandedPaths,
   buildLibraryTree,
@@ -25,7 +25,6 @@ import {
   flattenLibraryTree,
   initialExpandedPaths,
   isFilterActive,
-  normalizeSlashes,
   sumRootStats,
   type LibraryDir,
   type LibraryFileEntry,
@@ -277,10 +276,10 @@ export default function LibraryPage() {
   const initialLoading = status === 'loading' && files.length === 0
 
   const rootEntries: LibraryRootEntry[] = useMemo(() => {
-    const downloadKey = normalizeSlashes(downloadDir).toLowerCase()
+    const downloadKey = pathKey(downloadDir)
     return rootNodes.map((node) => ({
       rootDir: node.rootDir,
-      isDownloadDir: normalizeSlashes(node.rootDir).toLowerCase() === downloadKey,
+      isDownloadDir: pathKey(node.rootDir) === downloadKey,
       fileCount: node.fileCount,
       totalSize: node.totalSize,
       latest: node.latest,
@@ -363,7 +362,7 @@ export default function LibraryPage() {
       const normalized = normalizeDownloadDir(picked)
       if (!normalized) return
       const duplicates = configuredRoots.some(
-        (root) => normalizeSlashes(root).toLowerCase() === normalizeSlashes(normalized).toLowerCase(),
+        (root) => pathKey(root) === pathKey(normalized),
       )
       if (duplicates) {
         pushToast('info', '该目录已在扫描根中', normalized)
@@ -389,8 +388,7 @@ export default function LibraryPage() {
     setRemovingRoot(rootDir)
     try {
       const nextRoots = (settings.libraryRoots ?? []).filter(
-        (root) =>
-          normalizeSlashes(root).toLowerCase() !== normalizeSlashes(rootDir).toLowerCase(),
+        (root) => pathKey(root) !== pathKey(rootDir),
       )
       const saved = await saveSettingsCommand({
         ...settings,

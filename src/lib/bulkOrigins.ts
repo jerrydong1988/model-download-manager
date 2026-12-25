@@ -1,5 +1,6 @@
 import type { RepoDetail, RepoFile, Source } from '../types'
 import { bindingGroups } from './bindPath.ts'
+import { relativePathOf } from './downloadPaths.ts'
 import { shardOf } from './fileSelection.ts'
 import type { InventoryFile } from './libraryUpdates'
 
@@ -43,10 +44,9 @@ export interface BindProgress {
 
 /** Infer only the standard owner/repository layout underneath the actual scan root. */
 export function inferOrigin(file: InventoryFile) {
-  const root = file.rootDir.replace(/\\/g, '/').replace(/\/+$/, '') + '/'
-  const path = file.path.replace(/\\/g, '/')
-  if (!path.toLowerCase().startsWith(root.toLowerCase())) return null
-  const [owner, repo, ...rest] = path.slice(root.length).split('/')
+  const relative = relativePathOf(file.path, file.rootDir)
+  if (!relative) return null
+  const [owner, repo, ...rest] = relative.split('/')
   const valid = (s: string) => Boolean(s && /^[a-z\d_][a-z\d._-]*$/i.test(s))
   if (!valid(owner) || !valid(repo) || !rest.length || rest.some((s) => !s || s === '.' || s === '..'))
     return null
